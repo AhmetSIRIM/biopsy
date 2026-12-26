@@ -1,0 +1,155 @@
+namespace biopsy.resources
+
+// apkanalyzer asks `aapt dump badging` for the permissions. These are the rules of aapt, which
+// finds attributes by number and adds the permissions that old apps have without asking.
+
+const ID_NAME: u32 = 0x01010003
+const ID_MIN_SDK: u32 = 0x0101020c
+const ID_TARGET_SDK: u32 = 0x01010270
+const ID_MAX_SDK: u32 = 0x01010271
+
+/// What aapt takes for a target version without a number.
+const UNRELEASED_SDK: i32 = 10000
+
+const WRITE_STORAGE: str = "android.permission.WRITE_EXTERNAL_STORAGE"
+const READ_STORAGE: str = "android.permission.READ_EXTERNAL_STORAGE"
+const READ_PHONE_STATE: str = "android.permission.READ_PHONE_STATE"
+const READ_CONTACTS: str = "android.permission.READ_CONTACTS"
+const WRITE_CONTACTS: str = "android.permission.WRITE_CONTACTS"
+const READ_CALL_LOG: str = "android.permission.READ_CALL_LOG"
+const WRITE_CALL_LOG: str = "android.permission.WRITE_CALL_LOG"
+
+/// The numbers that Android gave the attribute names of an XML file.
+@derive(Copy)
+priv struct AttributeIds {
+    at: u64 = 0
+    count: u64 = 0
+}
+
+/// The permissions that decide about implied ones.
+const DECIDING: [str; 7] = [
+    WRITE_STORAGE, READ_STORAGE, READ_PHONE_STATE, READ_CONTACTS, WRITE_CONTACTS, READ_CALL_LOG, WRITE_CALL_LOG,
+]
+
+/// The most text of names that is read. No real manifest comes near it.
+const LONGEST_NAMES: u64 = 16777216
+
+/// Collects permissions as they are printed, each line once.
+priv struct Requests {
+    lines: Vec<str> = []
+    seen: std.SecureMap<str, ()>
+    deciding: Vec<str> = []
+    storage_max_sdk: i32 = -1
+}
+
+priv fn Requests.has(requests: Requests, name: str) -> bool { requests.deciding.any({ d => d == name }) }
+
+priv fn Requests.add(mut requests: Requests, name: str, max_sdk: i32) {
+    if name == WRITE_STORAGE { requests.storage_max_sdk = max_sdk }
+    if DECIDING.any({ d => d == name }) && !requests.has(name) { requests.deciding.push(name.clone()) }
+    let line = printed(name, max_sdk)
+    if requests.seen.contains(line) { return }
+    requests.seen.insert(line.clone(), ())
+    requests.lines.push(line)
+}
+
+priv fn no_root() -> biopsy.Failure { damaged("the manifest has no root element") }
+
+/// Lists the permissions a manifest asks for in the order of its binary XML, implied ones last.
+pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let requests = Requests { seen: std.SecureMap.new()? }
+    let budget = TextBudget { left: LONGEST_NAMES }
+    let whole = read_chunk(data, 0)?
+    if whole.kind != XML { fail damaged("the manifest is not binary XML") }
+    let document = read_document(data, whole)?
+    let ids = AttributeIds {}
+    let sdk: Option<Element> = .None
+    let depth: i64 = 0
+    let opened = false
+    let at = document.nodes_at
+    while at < document.end {
+        let node = read_chunk(data, at)?
+        at = node.end()
+        // aapt opens a file only if its first node is sound and something follows it.
+        if !opened && node.kind >= NAMESPACE_START && node.kind <= TEXT {
+            if at == document.end || (node.kind == ELEMENT_START && !holds_its_attributes(data, node)?) { fail no_root() }
+            opened = true
+        }
+        match node.kind {
+            RESOURCE_IDS => { ids = AttributeIds { at: node.at + node.header, count: (node.len - node.header) / 4 } }
+            ELEMENT_END => { depth -= 1 }
+            ELEMENT_START => {
+                // aapt stops at such an element and goes on with what it has.
+                if !holds_its_attributes(data, node)? { break }
+                depth += 1
+                if depth != 1 && depth != 2 { continue }
+                let element = read_element(data, node)?
+                let tag = string_at(mut budget, data, document.pool, element.name)?
+                if depth == 1 && tag != "manifest" { fail damaged("the manifest does not start with <manifest>") }
+                if depth == 2 && tag == "uses-sdk" { sdk = .Some(element) }
+                if depth == 2 && tag == "uses-permission" {
+                    let name = text_attribute(mut budget, data, document.pool, ids, element, ID_NAME)?
+                    if name == "" { fail damaged("a permission has no name") }
+                    requests.add(name, number_attribute(data, ids, element, ID_MAX_SDK)? ?? -1)
+                }
+            }
+            _ => (),
+        }
+    }
+    if !opened { fail no_root() }
+    // Only the last `uses-sdk` counts.
+    let target = if sdk is .Some(element) { read_target(mut budget, data, document.pool, ids, element)? } else { 0 }
+    requests.add_implied(target)
+    requests.lines
+}
+
+/// Finds an attribute by its number.
+priv fn find_attribute(data: [u8], ids: AttributeIds, element: Element, id: u32) -> Option<Attribute> fails { biopsy.Failure } {
+    for i in 0..element.attribute_count {
+        let attribute = read_attribute(data, element, i)?
+        if attribute.name < ids.count && u32_at(data, ids.at + attribute.name.to_u64() * 4)? == id { return .Some(attribute) }
+    }
+    .None
+}
+
+/// The text of an attribute, empty if it is not there.
+priv fn text_attribute(mut budget: TextBudget, data: [u8], pool: StringPool, ids: AttributeIds, element: Element, id: u32) -> str fails { biopsy.Failure } {
+    let .Some(attribute) = find_attribute(data, ids, element, id)? else { return "" }
+    if attribute.value.kind != STRING { fail damaged("the manifest has a value where a text should be") }
+    string_at(mut budget, data, pool, attribute.raw)?
+}
+
+priv fn number_attribute(data: [u8], ids: AttributeIds, element: Element, id: u32) -> Option<i32> fails { biopsy.Failure } {
+    let .Some(attribute) = find_attribute(data, ids, element, id)? else { return .None }
+    if attribute.value.kind < INT_DECIMAL || attribute.value.kind > COLOR_RGB4 { return .None }
+    .Some(attribute.value.data.to_i32())
+}
+
+/// The version that decides about implied permissions. Code names count unreleased, except for the first one that had its own rules.
+priv fn read_target(mut budget: TextBudget, data: [u8], pool: StringPool, ids: AttributeIds, element: Element) -> i32 fails { biopsy.Failure } {
+    let target: i32 = 0
+    if number_attribute(data, ids, element, ID_MIN_SDK)? is .Some(min) {
+        if min != -1 { target = min }
+    } else if text_attribute(mut budget, data, pool, ids, element, ID_MIN_SDK)? == "Donut" {
+        target = 4
+    }
+    if number_attribute(data, ids, element, ID_TARGET_SDK)? is .Some(number) { return std.num.max(target, number) }
+    let name = text_attribute(mut budget, data, pool, ids, element, ID_TARGET_SDK)?
+    if name == "Donut" { return std.num.max(target, 4) }
+    if name != "" && target == 0 { UNRELEASED_SDK } else { target }
+}
+
+priv fn Requests.add_implied(mut requests: Requests, target: i32) {
+    if target < 4 && !requests.has(WRITE_STORAGE) { requests.add(WRITE_STORAGE, -1) }
+    if target < 4 && !requests.has(READ_PHONE_STATE) { requests.add(READ_PHONE_STATE, -1) }
+    if requests.has(WRITE_STORAGE) && !requests.has(READ_STORAGE) { requests.add(READ_STORAGE, requests.storage_max_sdk) }
+    if target < 16 && requests.has(READ_CONTACTS) && !requests.has(READ_CALL_LOG) { requests.add(READ_CALL_LOG, -1) }
+    if target < 16 && requests.has(WRITE_CONTACTS) && !requests.has(WRITE_CALL_LOG) { requests.add(WRITE_CALL_LOG, -1) }
+}
+
+/// The name as aapt escapes it. apkanalyzer cuts it out of a line of aapt at a fixed place, so the
+/// last version with the permission sticks to it.
+priv fn printed(name: str, max_sdk: i32) -> str {
+    let escaped = name.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"")
+    if max_sdk == -1 { escaped } else { "$escaped' maxSdkVersion='$max_sdk" }
+}

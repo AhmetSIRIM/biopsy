@@ -242,24 +242,49 @@ fn DexFiles.proguard_effort(found: DexFiles, proguard: Proguard) -> u64 {
     effort
 }
 
-/// Lists what one of the dex files declares and uses.
+/// Lists what one of the dex files declares and uses, see [File.list].
 fn DexFiles.list(
     found: DexFiles,
     dex: DexFile,
     data: [u8],
+    mut reserve: Reserve,
     proguard: Proguard,
 ) -> Listing fails { biopsy.Failure } {
-    let company = Company { files: found.files.len(), sharers: dex.sharers }
     let entry = match dex.place {
-        .Whole => { return File.open(data, dex.header_at)?.list(company, proguard)? }
-        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(company, proguard)? }
+        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, mut reserve, proguard)? }
+        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, mut reserve, proguard)? }
         .Entry(e) => e
     }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(company, proguard)?
+        return File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, proguard)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(company, proguard)?
+    File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, proguard)?
+}
+
+/// Lists all dex files, several at once.
+fn DexFiles.list_all(
+    found: DexFiles,
+    data: [u8],
+    proguard: Proguard,
+) -> Vec<Listing> needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    let results = std.tasks.par_map_dynamic(found.files, 1) { dex =>
+        let nothing = Reserve {}
+        try found.list(dex, data, mut nothing, proguard)
+    }
+    let reserve = RESERVE
+    let listings: Vec<Listing> = Vec.with_capacity(results.len())
+    let at: u64 = 0
+    for result in move results {
+        listings.push(match move result {
+            .Ok(listing) => move listing,
+            // The file may need the reserve. One after the other the files get it in the same order
+            // each time. A file with another fault fails once more.
+            .Err(_) => found.list(found.files[at], data, mut reserve, proguard)?,
+        })
+        at += 1
+    }
+    listings
 }
 
 /// Writes a path as Java does, without empty parts.

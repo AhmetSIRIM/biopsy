@@ -159,17 +159,14 @@ pub fn PackageTree.read(
 ) -> PackageTree needs { std.tasks.Tasks } fails { biopsy.Failure } {
     let tree = PackageTree.new(proguard.key, filter.with_removed, found.effort)
     tree.effort.left += found.proguard_effort(proguard)
-    let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, proguard) }
+    // A damaged file ends this before any file costs work for the tree: the size that it claims
+    // allows work for which there are no bytes.
+    let listings = found.list_all(data, proguard)?
     if proguard.removed.take() is .Some(removed) {
         tree.removed = 0
         tree.listings.push(removed)
     }
-    for listing in move listings {
-        match move listing {
-            .Ok(l) => tree.add(move l)?,
-            .Err(e) => { fail e }
-        }
-    }
+    for listing in move listings { tree.add(move listing)? }
     tree.sum()
     tree
 }

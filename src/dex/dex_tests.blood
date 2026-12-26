@@ -447,11 +447,13 @@ test "parts that are shared too often are refused" {
         for i in 1..100 { put_u32(mut data, classes_at + i * 32 + 24, members_at) }
         assert !is_refused(data)
 
-        // One of very many small dex files in the same bytes may do less.
+        // One of very many small dex files in the same bytes needs the reserve.
         put_u32(mut data, 32, 120)
         let file = File.open(data, 0)?
-        assert (try file.list(Company {}, no_proguard())).is_ok()
-        let error = (try file.list(Company { files: 1000000, sharers: 1000000 }, no_proguard())).err()
+        let reserve = RESERVE
+        assert (try file.list(1000000, mut reserve, no_proguard())).is_ok()
+        reserve.effort = 1000
+        let error = (try file.list(1000000, mut reserve, no_proguard())).err()
         assert error is .Some(e) && e.message.contains("too much work")
     }
 }
@@ -525,23 +527,75 @@ test "only bytes that can be there allow work" {
     assert found.effort.left <= FREE_TOTAL_EFFORT + small.len() * EFFORT_RATIO
 }
 
-test "many dex files share one free part of text" {
+test "a damaged file is reported before the others cost work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It claims to unpack to very much, and it has enough packed bytes for that.
+        let liar = second_dex()
+        let noise: u32 = 1
+        for _ in 0..100000 {
+            noise = (noise * 75 + 74) % 65537
+            liar.push((noise & 255).to_u8())
+        }
+        put_u32(mut liar, 32, 100000000)
+        let data = biopsy.archive.zip([
+            biopsy.archive.Sample { name: "classes.dex", content: first_dex() }
+            biopsy.archive.Sample { name: "liar.dex", content: liar, deflated: true }
+        ])
+        let entry_at = std.bytes.rfind(data, b"PK\x01\x02") ?? 0
+        put_u32(mut data, entry_at + 24, 100000000)
+        let found = find_dex_files(data, "sample.apk")?
+        assert found.files.len() == 2
+        found.effort.left = 0
+        let message: str = try {
+            let _ = PackageTree.read(data, found, no_proguard(), PackageFilter {})?
+            "nothing"
+        } catch {
+            biopsy.Failure { message } => message
+        }
+        assert message.contains("liar.dex")
+    }
+}
+
+/// A small dex file with methods that all have the same very long signature.
+priv fn with_long_signatures() -> Vec<u8> fails { biopsy.Failure } {
     // Each parameter repeats a type name of a hundred letters.
     let class = "L${"a".repeat(100)};"
     let parameters = [class.clone() for _ in 0..100]
     let methods: Vec<SampleMethod> = []
-    for _ in 0..100 {
-        methods.push(SampleMethod { class: class.clone(), name: "a", parameters: parameters.clone() })
-    }
+    for i in 0..100 { methods.push(SampleMethod { class: class.clone(), name: "m$i", parameters: parameters.clone() }) }
     let data = SampleDex { methods }.write()
-    // All protos use the first list of parameters, which makes the file small.
+    // All protos use the first list of parameters.
     let protos_at = File.open(data, 0)?.protos.at
     let list_at = u32_at(data, protos_at + 8)?.to_u64()
     for i in 0..100 { put_u32(mut data, protos_at + i * 12 + 8, list_at) }
-    put_u32(mut data, 32, 2000)
-    let changed = File.open(data, 0)?
-    assert (try changed.list(Company {}, no_proguard())).is_ok()
-    assert (try changed.list(Company { files: 1000, sharers: 1000 }, no_proguard())).is_err()
+    data
+}
+
+test "one file with long signatures is read among many small ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let samples: Vec<biopsy.archive.Sample> = [
+            biopsy.archive.Sample { name: "classes.dex", content: with_long_signatures()? }
+        ]
+        for i in 0..1000 { samples.push(biopsy.archive.Sample { name: "$i.dex", content: second_dex() }) }
+        assert !is_refused(biopsy.archive.zip(samples))
+    }
+}
+
+test "all dex files share one reserve" {
+    provide { std.sys.Host } {
+        let data = with_long_signatures()?
+        let file = File.open(data, 0)?
+        let reserve = RESERVE
+        let text = file.list(1000, mut reserve, no_proguard())?.text.len()
+        let needed = RESERVE.text - reserve.text
+        assert needed == text - file.own_share(1000)
+        // Enough for two of them, but not for three.
+        reserve.text = needed * 3 - 1
+        for _ in 0..2 { assert (try file.list(1000, mut reserve, no_proguard())).is_ok() }
+        let error = (try file.list(1000, mut reserve, no_proguard())).err()
+        // Nothing is wrong with the file itself.
+        assert error is .Some(e) && e.message.starts_with("the names of all")
+    }
 }
 
 test "damaged dex files are refused or read, but never crash" (seed: u64) {

@@ -1,0 +1,304 @@
+namespace biopsy.resources
+
+const TEST_STRINGS: [str; 13] = [
+    "name", "minSdkVersion", "maxSdkVersion", "manifest", "uses-sdk", "uses-permission", "android",
+    "http://schemas.android.com/apk/res/android", "android.permission.CAMERA", "LinearLayout", "text", "A & B", "",
+]
+
+const TEST_IDS: [u32; 3] = [ID_NAME, ID_MIN_SDK, ID_MAX_SDK]
+
+@derive(Copy)
+priv struct TestAttribute {
+    name: u32
+    raw: u32 = NO_STRING
+    kind: u8 = 0
+    data: u32 = 0
+}
+
+priv fn test_chunk(kind: u16, head: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(kind)
+    out.push_u16_le(head.len().to_u16() + 8)
+    out.push_u32_le((head.len() + body.len()).to_u32() + 8)
+    out.push_bytes(head)
+    out.push_bytes(body)
+    out
+}
+
+priv fn test_numbers(numbers: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in numbers { out.push_u32_le(n) }
+    out
+}
+
+/// A pool with strings of up to 127 bytes, in UTF-8 or as ASCII in UTF-16.
+priv fn test_pool(strings: [str], utf8: bool) -> Vec<u8> {
+    let offsets: Vec<u8> = []
+    let content: Vec<u8> = []
+    for s in strings {
+        offsets.push_u32_le(content.len().to_u32())
+        if utf8 {
+            content.push_bytes([std.text.char_count(s).to_u8(), s.len().to_u8()])
+            content.push_bytes(s)
+            content.push(0)
+        } else {
+            content.push_u16_le(s.len().to_u16())
+            for i in 0..s.len() { content.push_u16_le(s.byte(i).to_u16()) }
+            content.push_u16_le(0)
+        }
+    }
+    let head = test_numbers([strings.len().to_u32(), 0, if utf8 { UTF8_FLAG } else { 0 }, offsets.len().to_u32() + 28, 0])
+    offsets.push_bytes(content)
+    test_chunk(STRING_POOL, head, offsets)
+}
+
+priv fn test_node(kind: u16, body: [u8]) -> Vec<u8> { test_chunk(kind, test_numbers([1, NO_STRING]), body) }
+
+priv fn test_start(name: u32, attributes: [TestAttribute]) -> Vec<u8> {
+    let body = test_numbers([NO_STRING, name, 0x00140014, attributes.len().to_u32(), 0])
+    for a in attributes {
+        body.push_bytes(test_numbers([if a.name < 3 { 7 } else { NO_STRING }, a.name, a.raw, 8 | (a.kind.to_u32() << 24), a.data]))
+    }
+    test_node(ELEMENT_START, body)
+}
+
+priv fn test_end(name: u32) -> Vec<u8> { test_node(ELEMENT_END, test_numbers([NO_STRING, name])) }
+
+priv fn test_document(utf8: bool, nodes: [Vec<u8>]) -> Vec<u8> {
+    let body = test_pool(TEST_STRINGS, utf8)
+    body.push_bytes(test_chunk(RESOURCE_IDS, [], test_numbers(TEST_IDS)))
+    body.push_bytes(test_node(NAMESPACE_START, test_numbers([6, 7])))
+    for n in nodes { body.push_bytes(n) }
+    test_chunk(XML, [], body)
+}
+
+/// A manifest that asks for the camera up to version 28.
+priv fn test_manifest(utf8: bool) -> Vec<u8> {
+    test_document(utf8, [
+        test_start(3, [])
+        test_start(4, [TestAttribute { name: 1, kind: INT_DECIMAL, data: 21 }])
+        test_end(4)
+        test_start(5, [TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }, TestAttribute { name: 2, kind: INT_DECIMAL, data: 28 }])
+        test_end(5)
+        test_end(3)
+    ])
+}
+
+test "binary XML becomes text" {
+    let expected = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <manifest
+            xmlns:android="http://schemas.android.com/apk/res/android">
+
+            <uses-sdk
+                android:minSdkVersion="21" />
+
+            <uses-permission
+                android:name="android.permission.CAMERA"
+                android:maxSdkVersion="28" />
+        </manifest>
+
+        """
+    assert std.text.from_utf8_lossy(decode_xml(test_manifest(true))?) == expected
+    assert std.text.from_utf8_lossy(decode_xml(test_manifest(false))?) == expected
+}
+
+test "layouts get an end tag, and text and values are not escaped" {
+    let data = test_document(true, [
+        test_start(9, [TestAttribute { name: 10, raw: 12, kind: STRING, data: 11 }])
+        test_start(9, [])
+        test_end(9)
+        test_node(TEXT, test_numbers([11, 8, 0]))
+        test_end(9)
+    ])
+    let expected = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <LinearLayout
+            xmlns:android="http://schemas.android.com/apk/res/android"
+            text="A & B">
+
+            <LinearLayout>
+
+            </LinearLayout>
+            A & B
+        </LinearLayout>
+
+        """
+    assert std.text.from_utf8_lossy(decode_xml(data)?) == expected
+}
+
+priv fn shown(kind: u8, data: u32) -> str fails { biopsy.Failure } {
+    let pool = test_pool(["one"], true)
+    let out = std.bytes.Bytes.new()
+    push_value(mut out, pool, read_pool(pool, read_chunk(pool, 0)?)?, Value { kind, data })?
+    std.text.from_utf8_lossy(out)
+}
+
+test "values look as in apkanalyzer" {
+    assert shown(NULL, 0)? == "@null"
+    assert shown(NULL, 1)? == "@empty"
+    assert shown(REFERENCE, 0)? == "@null"
+    assert shown(REFERENCE, 0x7f010002)? == "@ref/0x7f010002"
+    assert shown(ATTRIBUTE, 0)? == "?ref/0x0"
+    assert shown(STRING, 0)? == "one"
+    assert shown(STRING, 5)? == "@string/0x5"
+    assert (try shown(STRING, NO_STRING)).is_err()
+    assert shown(FLOAT, 0x3f000000)? == "0.5"
+    assert shown(FLOAT, 0x80000000)? == "-0"
+    assert shown(FLOAT, 0x7f800000)? == "∞"
+    assert shown(DIMENSION, 0x00001001)? == "16dp"
+    assert shown(DIMENSION, 0xfffff000)? == "16777200px"
+    assert shown(DIMENSION, 0x00000109)? == "1???"
+    assert shown(FRACTION, 0x00003210)? == "39.0625%"
+    assert shown(INT_DECIMAL, 0xffffffff)? == "-1"
+    assert shown(INT_HEX, 0xffffffff)? == "0xffffffff"
+    assert shown(BOOLEAN, 0xffffffff)? == "true"
+    assert shown(COLOR_ARGB8, 0x0a0b0c0d)? == "#0A0B0C0D"
+    assert shown(COLOR_RGB8, 0xff0b0c0d)? == "#0B0C0D"
+    assert shown(COLOR_ARGB4, 0xff112233)? == "#F123"
+    assert shown(COLOR_RGB4, 0xff112233)? == "#123"
+    assert (try shown(9, 0)).is_err()
+}
+
+test "large numbers keep the digits that Java keeps" {
+    assert shown(FLOAT, 0x5b0de0b6)? == "39935044004872192"
+    assert shown(FLOAT, 0x5d800000)? == "1152921504606846980"
+    assert shown(FLOAT, 0x60ad78ec)? == "100000002004087730000"
+    assert shown(FLOAT, 0x7f7fffff)? == "340282346638528860000000000000000000000"
+}
+
+priv fn permissions(attributes: Vec<TestAttribute>) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    read_permissions(test_document(true, [test_start(3, []), test_start(5, attributes), test_end(5), test_end(3)]))?
+}
+
+test "old apps have permissions that they do not ask for" {
+    provide { std.sys.Host } {
+        assert read_permissions(test_manifest(true))? == ["android.permission.CAMERA' maxSdkVersion='28"]
+        let camera = TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }
+        assert permissions([camera])? == ["android.permission.CAMERA", WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+        let nameless: Option<Vec<str>> = try permissions([])
+        assert nameless.is_none()
+    }
+}
+
+test "only the last sdk element counts" {
+    provide { std.sys.Host } {
+        let camera = TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }
+        let new = test_start(4, [TestAttribute { name: 1, kind: INT_DECIMAL, data: 21 }])
+        let wrong = test_start(4, [TestAttribute { name: 1, kind: REFERENCE, data: 21 }])
+        let old = [test_start(3, []), new.clone(), test_end(4), test_start(4, []), test_end(4), test_end(3)]
+        assert read_permissions(test_document(true, old))? == [WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+        let recent = [test_start(3, []), wrong, test_end(4), new, test_end(4), test_start(5, [camera]), test_end(5), test_end(3)]
+        assert read_permissions(test_document(true, recent))? == ["android.permission.CAMERA"]
+    }
+}
+
+test "permissions end at an element that claims attributes of others" {
+    provide { std.sys.Host } {
+        let camera = test_start(5, [TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }])
+        let greedy = test_start(4, [])
+        greedy[28] = 255
+        greedy[29] = 255
+        let sdk = test_start(4, [TestAttribute { name: 1, kind: INT_DECIMAL, data: 21 }])
+        let nodes: Vec<Vec<u8>> = [test_start(3, []), sdk, test_end(4), camera.clone(), test_end(5), greedy, camera, test_end(5)]
+        let many = nodes.clone()
+        for _ in 0..4000 { many.push(test_start(4, [])) }
+        assert read_permissions(test_document(true, nodes))? == ["android.permission.CAMERA"]
+        assert read_permissions(test_document(true, many))? == ["android.permission.CAMERA"]
+    }
+}
+
+test "a manifest without a root element has no permissions" {
+    provide { std.sys.Host } {
+        let greedy = test_start(3, [])
+        greedy[28] = 255
+        let text = test_node(TEXT, test_numbers([10, 8, 0]))
+        let documents: Vec<Vec<Vec<u8>>> = [[], [text], [greedy, test_end(3)]]
+        for nodes in documents {
+            let body = test_pool(TEST_STRINGS, true)
+            for n in nodes { body.push_bytes(n) }
+            let refused: Option<Vec<str>> = try read_permissions(test_chunk(XML, [], body))
+            assert refused.is_none()
+        }
+        let empty = test_document(true, [test_start(3, []), test_end(3)])
+        assert read_permissions(empty)? == [WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+    }
+}
+
+test "end tags without a start tag move the depth below zero" {
+    let data = test_document(true, [test_end(10), test_end(10), test_start(3, []), test_start(4, []), test_end(4), test_start(4, []), test_end(4)])
+    let expected = """
+        <?xml version="1.0" encoding="utf-8"?>
+        </text>
+        </text>
+
+        <manifest
+        xmlns:android="http://schemas.android.com/apk/res/android">
+
+        <uses-sdk />
+
+        <uses-sdk />
+
+        """
+    assert std.text.from_utf8_lossy(decode_xml(data)?) == expected
+    provide { std.sys.Host } { assert read_permissions(data)?.len() == 3 }
+}
+
+test "the pieces of a decoded file make up its text" {
+    let data = test_manifest(true)
+    let .Some(decoder) = XmlDecoder.new(data)? else { fail damaged("it is XML") }
+    let whole = std.bytes.Bytes.new()
+    let longest: u64 = 0
+    while decoder.next()? {
+        longest = std.num.max(longest, decoder.piece().len())
+        whole.push_bytes(decoder.piece())
+    }
+    let text = decode_xml(data)?
+    assert std.bytes.eq(whole, text)
+    assert longest < 100
+}
+
+test "a namespace is found among many" {
+    let spaces = Namespaces {}
+    for i in 0..MOST_NAMESPACES { spaces.add("u${i * 7 % MOST_NAMESPACES}", "p$i")? }
+    spaces.add("u7", "other")?
+    assert std.bytes.eq(spaces.prefix("u7"), "other")
+    assert std.bytes.eq(spaces.prefix("u14"), "p2")
+    assert std.bytes.eq(spaces.prefix("u"), "")
+    assert std.bytes.eq(spaces.prefix("v"), "")
+    assert spaces.uris[1] == "u7"
+    assert (try spaces.add("one more", "p")).is_err()
+}
+
+test "one string used very often is refused" {
+    let long = "x".repeat(120)
+    let pool = test_pool([long.clone()], true)
+    let budget = TextBudget { left: 300 }
+    let read = read_pool(pool, read_chunk(pool, 0)?)?
+    for _ in 0..2 { assert string_at(mut budget, pool, read, 0)? == long }
+    assert (try string_at(mut budget, pool, read, 0)).is_err()
+}
+
+test "damaged XML is refused or read, but never crashes" (seed: u64) {
+    provide { std.sys.Host } {
+        let state = seed * 7919 + 1
+        let read: u64 = 0
+        let refused: u64 = 0
+        for round in 0..4000 {
+            let data = test_manifest(round % 2 == 0)
+            for _ in 0..round % 4 + 1 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = (state >> 8) % data.len()
+                state = (state * 1103515245 + 12345) & 2147483647
+                let kind = state >> 28
+                data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { (state >> 16).to_u8() }
+            }
+            if round % 5 == 0 { data.truncate((state >> 8) % data.len()) }
+            let decoded: Option<Vec<u8>> = try decode_xml(data)
+            if decoded.is_some() { read += 1 } else { refused += 1 }
+            let _: Option<Vec<str>> = try read_permissions(data)
+            if decoded is .Some(text) { let _ = try biopsy.manifest.read_facts(text) }
+        }
+        assert read > 0 && refused > 0
+    }
+}

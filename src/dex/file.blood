@@ -145,7 +145,8 @@ pub fn File.string(file: File, index: u64, mut effort: Effort) -> [u8] fails { b
     let limit = std.num.min(file.data.len(), cursor.at + LONGEST_NAME + 1)
     let end = file.data.find_byte(cursor.at, limit, 0)
     effort.spend(end - cursor.at)?
-    if end == limit { fail damaged("a string has no end") }
+    if end == file.data.len() { fail damaged("a string has no end") }
+    if end == limit { fail biopsy.Failure { message: "a name in the dex file is too long" } }
     file.data[cursor.at..end]
 }
 

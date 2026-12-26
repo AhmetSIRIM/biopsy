@@ -1,0 +1,381 @@
+namespace biopsy.resources
+
+const PACKAGE: u16 = 0x0200
+const TYPE: u16 = 0x0201
+const TYPE_SPEC: u16 = 0x0202
+
+const PACKAGE_NAME_UNITS: u64 = 128
+
+/// No real table comes near these. They keep the work on a damaged one small.
+const MOST_PACKAGES: u64 = 65536
+const LONGEST_LISTING: u64 = 1073741824
+const LONGEST_LINE: u64 = 67108864
+
+/// The bits of a type that say how it stores where its entries are.
+const SPARSE: u8 = 1
+const SHORT_OFFSETS: u8 = 2
+
+/// How many numbers a sparse type can give to its entries.
+const SPARSE_NUMBERS: u64 = 65536
+
+/// The bits of an entry that say what follows its head.
+const COMPLEX: u16 = 1
+const COMPACT: u16 = 8
+
+/// The size of one value of a group: its name and the value itself.
+const GROUP_ITEM: u64 = 12
+
+const NO_ENTRY: u32 = 0xffffffff
+
+/// A `resources.arsc` file.
+pub struct Table {
+    data: [u8]
+    strings: Option<Chunk>
+    packages: Vec<Package>
+}
+
+/// A package by name and place. Its names of types and keys are looked up when a command needs them.
+pub struct Package {
+    name: str
+    content: Chunk
+}
+
+/// The values that one type of resource has in one configuration.
+@derive(Copy)
+struct TypeTable {
+    flags: u8
+    entry_count: u64
+    entries_at: u64
+    configuration: Configuration
+    offsets_at: u64
+}
+
+@derive(Copy)
+struct Entry {
+    key: u32
+    kind: EntryKind
+}
+
+@derive(Copy)
+enum EntryKind {
+    Single(Value)
+    Group { at: u64, count: u32 }
+}
+
+/// Reads the head of a table and finds its packages, in the order in which apkanalyzer lists them.
+pub fn Table.read(data: [u8]) -> Table needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let whole = read_chunk(data, 0)?
+    if whole.kind != TABLE { fail damaged("they are not a resource table") }
+    let strings: Option<Chunk> = .None
+    let found: Vec<Package> = []
+    let at = whole.at + whole.header
+    while at < whole.end() {
+        let child = read_chunk(data, at)?
+        if child.kind == STRING_POOL { strings = .Some(child) }
+        if child.kind == PACKAGE {
+            if found.len() == MOST_PACKAGES { fail damaged("the table has too many packages") }
+            found.push(Package { name: read_package_name(data, child.at + 12)?, content: child })
+        }
+        at = child.end()
+    }
+    if strings.is_none() { fail damaged("the table has no strings") }
+    // Nothing is needed from behind the table, but apkanalyzer refuses a file with a broken rest.
+    at = whole.end()
+    while at < data.len() { at = read_chunk(data, at)?.end() }
+    Table { data, strings, packages: in_java_order(found)? }
+}
+
+/// Packages with one name stay together, at the place of the first.
+priv fn in_java_order(found: Vec<Package>) -> Vec<Package> needs { std.sys.Random } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let groups: Vec<Vec<Package>> = []
+    let places: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for p in found {
+        let known: Option<u64> = try places.get(p.name)
+        if known is .Some(place) {
+            groups[place].push(p.clone())
+        } else {
+            places.insert(p.name.clone(), names.len())
+            names.push(p.name.clone())
+            groups.push([p.clone()])
+        }
+    }
+    let sorted: Vec<Package> = []
+    for i in biopsy.java.hash_order(names) { for p in groups[i] { sorted.push(p.clone()) } }
+    sorted
+}
+
+priv fn Package.types(package: Package, data: [u8]) -> StringPool fails { biopsy.Failure } { package.pool(data, 268)? }
+
+priv fn Package.keys(package: Package, data: [u8]) -> StringPool fails { biopsy.Failure } { package.pool(data, 276)? }
+
+/// The names whose place is stored at `field`.
+priv fn Package.pool(package: Package, data: [u8], field: u64) -> StringPool fails { biopsy.Failure } {
+    let chunk = read_chunk(data, package.content.at + u32_at(data, package.content.at + field)?.to_u64())?
+    if chunk.kind != STRING_POOL { fail damaged("a package has no names") }
+    read_pool(data, chunk)?
+}
+
+/// A name that fills all its space has no end mark. apkanalyzer takes it for empty.
+priv fn read_package_name(data: [u8], at: u64) -> str fails { biopsy.Failure } {
+    let units: u64 = 0
+    while units < PACKAGE_NAME_UNITS && u16_at(data, at + units * 2)? != 0 { units += 1 }
+    if units == PACKAGE_NAME_UNITS { return "" }
+    let name = std.bytes.Bytes.new()
+    push_units(mut name, data, at, units)?
+    std.text.from_utf8_lossy(name)
+}
+
+/// Finds the package called `name`, or the first one if no name is given.
+pub fn Table.package(table: Table, name: Option<str>) -> Package fails { biopsy.Failure } {
+    for p in table.packages {
+        let .Some(wanted) = name else { return p.clone() }
+        if p.name == wanted { return p.clone() }
+    }
+    fail biopsy.Failure { message: if name is .Some(wanted) { "there is no package $wanted" } else { "the resource table has no packages" } }
+}
+
+pub fn Table.package_names(table: Table) -> Vec<str> { [p.name.clone() for p in table.packages] }
+
+/// Walks over the tables of one type, one for each configuration.
+@derive(Copy)
+pub struct TypeTables {
+    data: [u8]
+    id: u32
+    at: u64
+    end: u64
+}
+
+/// Finds the tables of the type called `name`. All of them are read once, so that a damaged one is
+/// found before the first line.
+pub fn Table.types(table: Table, package: Package, name: str) -> TypeTables fails { biopsy.Failure } {
+    let data = table.data
+    let budget = TextBudget {}
+    let types = package.types(data)?
+    let id: u32 = 0
+    while id < types.count && string_at(mut budget, data, types, id)? != name { id += 1 }
+    if id == types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
+    id += 1
+    let declared = false
+    let start = package.content.at + package.content.header
+    let at = start
+    while at < package.content.end() {
+        let child = read_chunk(data, at)?
+        at = child.end()
+        if (child.kind != TYPE && child.kind != TYPE_SPEC) || u8_at(data, child.at + 8)?.to_u32() != id { continue }
+        if child.kind == TYPE_SPEC { declared = true } else { read_type(data, child)? }
+    }
+    if !declared { fail damaged("the type $name is not declared") }
+    TypeTables { data, id, at: start, end: package.content.end() }
+}
+
+/// Reads the next table of the type `id` between `at` and `end`, and moves `at` behind it.
+priv fn next_type(
+    data: [u8],
+    mut at: u64,
+    end: u64,
+    id: u32,
+) -> Option<TypeTable> from { data } fails { biopsy.Failure } {
+    while at < end {
+        let child = read_chunk(data, at)?
+        at = child.end()
+        if child.kind == TYPE && u8_at(data, child.at + 8)?.to_u32() == id { return .Some(read_type(data, child)?) }
+    }
+    .None
+}
+
+/// The name of the next configuration that the type has values for.
+pub fn TypeTables.next_configuration(mut tables: TypeTables) -> Option<str> fails { biopsy.Failure } {
+    if next_type(tables.data, mut tables.at, tables.end, tables.id)? is .Some(t) { .Some(t.configuration.folder_name()) } else { .None }
+}
+
+priv fn read_type(data: [u8], chunk: Chunk) -> TypeTable fails { biopsy.Failure } {
+    let configuration = read_configuration(data, chunk.at + 20)?
+    TypeTable {
+        flags: u8_at(data, chunk.at + 9)?
+        entry_count: u32_at(data, chunk.at + 12)?.to_u64()
+        entries_at: chunk.at + u32_at(data, chunk.at + 16)?.to_u64()
+        offsets_at: chunk.at + 20 + configuration.fields.len()
+        configuration
+    }
+}
+
+/// The type called `type_name` in the configuration called `configuration`.
+priv fn Table.type_in(table: Table, package: Package, type_name: str, configuration: str) -> TypeTable fails { biopsy.Failure } {
+    let tables = table.types(package, type_name)?
+    while next_type(table.data, mut tables.at, tables.end, tables.id)? is .Some(t) {
+        if t.configuration.folder_name() == configuration { return t }
+    }
+    fail biopsy.Failure { message: "the type $type_name has no configuration $configuration" }
+}
+
+/// Where the entry at `index` begins, if there is one.
+priv fn entry_place(data: [u8], t: TypeTable, index: u64) -> Option<u64> fails { biopsy.Failure } {
+    if (t.flags & SPARSE) != 0 {
+        return .Some(t.entries_at + u16_at(data, t.offsets_at + index * 4 + 2)?.to_u64() * 4)
+    }
+    if (t.flags & SHORT_OFFSETS) != 0 {
+        let offset = u16_at(data, t.offsets_at + index * 2)?
+        return if offset == 0xffff { .None } else { .Some(t.entries_at + offset.to_u64() * 4) }
+    }
+    let offset = u32_at(data, t.offsets_at + index * 4)?
+    if offset == NO_ENTRY { .None } else { .Some(t.entries_at + offset.to_u64()) }
+}
+
+priv fn check_entry(data: [u8], place: u64, mut budget: TextBudget) fails { biopsy.Failure } {
+    match read_entry(data, place)?.kind {
+        .Single(value) => value.check()?,
+        .Group { at, count } => {
+            for i in 0..count.to_u64() {
+                budget.spend(GROUP_ITEM)?
+                read_value(data, at + i * GROUP_ITEM + 4)?.check()?
+            }
+        }
+    }
+}
+
+/// Reads all entries, so that a damaged one prints nothing. A sparse type stores its entries in any
+/// order and with a number each. Its places are returned by number, and the last one of a number counts.
+priv fn check_entries(data: [u8], t: TypeTable, mut budget: TextBudget) -> Vec<Option<u64>> fails { biopsy.Failure } {
+    let numbered: Vec<Option<u64>> = std.Vec.filled(if (t.flags & SPARSE) != 0 { SPARSE_NUMBERS } else { 0 }, .None)
+    for i in 0..t.entry_count {
+        let place = entry_place(data, t, i)?
+        if place is .Some(at) { check_entry(data, at, mut budget)? }
+        if (t.flags & SPARSE) == 0 { continue }
+        let number = u16_at(data, t.offsets_at + i * 4)?.to_u64()
+        numbered[number] = place
+    }
+    numbered
+}
+
+priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
+    let flags = u16_at(data, at + 2)?
+    if (flags & COMPACT) != 0 {
+        if (flags & COMPLEX) != 0 { fail damaged("an entry is of two kinds") }
+        let value = Value { kind: (flags >> 8).to_u8(), data: u32_at(data, at + 4)? }
+        return Entry { key: u16_at(data, at)?.to_u32(), kind: .Single(value) }
+    }
+    let key = u32_at(data, at + 4)?
+    if (flags & COMPLEX) == 0 { return Entry { key, kind: .Single(read_value(data, at + 8)?) } }
+    // The number is signed in Java, and a negative one means that there are no values.
+    let count = u32_at(data, at + 12)?
+    Entry { key, kind: .Group { at: at + 16, count: if count.to_i32() < 0 { 0 } else { count } } }
+}
+
+/// Makes the lines of `resources names` or `resources value`, so that only one is in memory.
+pub struct Lines {
+    data: [u8]
+    strings: StringPool
+    package: Package
+    entries: TypeTable
+    numbered: Vec<Option<u64>>
+    next_index: u64 = 0
+    budget: TextBudget
+    line: std.bytes.Bytes
+}
+
+/// Prepares the lines for a type in one configuration.
+pub fn Table.lines(table: Table, package: Package, type_name: str, configuration: str) -> Lines fails { biopsy.Failure } {
+    let .Some(strings) = table.strings else { fail damaged("the table has no strings") }
+    let entries = table.type_in(package, type_name, configuration)?
+    let checking = TextBudget { left: LONGEST_LISTING }
+    Lines {
+        data: table.data
+        strings: read_pool(table.data, strings)?
+        entries
+        numbered: check_entries(table.data, entries, mut checking)?
+        package: package.clone()
+        budget: TextBudget { left: LONGEST_LISTING }
+        line: std.bytes.Bytes.new()
+    }
+}
+
+/// The line that the last call of `next_name` or `next_value` made, with its line break.
+pub fn Lines.line(lines: Lines) -> [u8] { lines.line.view_of() }
+
+priv fn Lines.next_entry(mut lines: Lines) -> Option<Entry> fails { biopsy.Failure } {
+    let is_sparse = (lines.entries.flags & SPARSE) != 0
+    let count = if is_sparse { lines.numbered.len() } else { lines.entries.entry_count }
+    while lines.next_index < count {
+        let index = lines.next_index
+        lines.next_index += 1
+        let place = if is_sparse { lines.numbered[index] } else { entry_place(lines.data, lines.entries, index)? }
+        if place is .Some(at) { return .Some(read_entry(lines.data, at)?) }
+    }
+    .None
+}
+
+/// Appends the name of an entry. A package may lack the names if it has no entries.
+priv fn Lines.push_key(mut lines: Lines, entry: Entry) fails { biopsy.Failure } {
+    push_string(mut lines.line, lines.data, lines.package.keys(lines.data)?, entry.key)?
+}
+
+/// Moves to the name of the next resource. `false` means that there is no more.
+pub fn Lines.next_name(mut lines: Lines) -> bool fails { biopsy.Failure } {
+    let .Some(entry) = lines.next_entry()? else { return false }
+    lines.line.clear()
+    lines.push_key(entry)?
+    lines.line.push_byte('\n')
+    lines.budget.spend(lines.line.len())?
+    true
+}
+
+/// Moves to the value of the next resource called `name`. `false` means that there is no more.
+pub fn Lines.next_value(mut lines: Lines, name: str) -> bool fails { biopsy.Failure } {
+    let other_key: Option<u32> = .None
+    while lines.next_entry()? is .Some(entry) {
+        if other_key == .Some(entry.key) { continue }
+        lines.line.clear()
+        lines.push_key(entry)?
+        lines.budget.spend(lines.line.len())?
+        if !std.bytes.eq(lines.line, name) {
+            other_key = .Some(entry.key)
+            continue
+        }
+        lines.line.clear()
+        match entry.kind {
+            .Single(value) => lines.push_table_value(value)?,
+            .Group { at, count } => {
+                let places = group_places(lines.data, at, count, mut lines.budget)?
+                for i in 0..places.len() {
+                    if i > 0 { lines.line.push_str(", ") }
+                    lines.push_table_value(read_value(lines.data, places[i])?)?
+                }
+            }
+        }
+        lines.line.push_byte('\n')
+        lines.budget.spend(lines.line.len())?
+        return true
+    }
+    false
+}
+
+priv fn Lines.push_table_value(mut lines: Lines, value: Value) fails { biopsy.Failure } {
+    if value.kind == STRING && value.data >= lines.strings.count { fail damaged("string ${value.data} is missing") }
+    push_value(mut lines.line, lines.data, lines.strings, value)?
+    if lines.line.len() > LONGEST_LINE { fail damaged("a value is too long") }
+}
+
+/// Where the values of an array, a style or a plural are, in the order in which they are printed. A
+/// name that comes again replaces the first value and keeps its place.
+priv fn group_places(data: [u8], at: u64, count: u32, mut budget: TextBudget) -> Vec<u64> fails { biopsy.Failure } {
+    budget.spend(count.to_u64() * GROUP_ITEM)?
+    // Two numbers share one, because a damaged group can have millions of values: first the name and
+    // the index, then the first and the last index of a name.
+    let pairs = std.Vec.with_capacity(std.num.min(count.to_u64(), data.len() / GROUP_ITEM))
+    for i in 0..count.to_u64() { pairs.push((u32_at(data, at + i * GROUP_ITEM)?.to_u64() << 32) | i) }
+    pairs.sort()
+    let names: u64 = 0
+    let from: u64 = 0
+    while from < pairs.len() {
+        let last = from
+        while last + 1 < pairs.len() && pairs[last + 1] >> 32 == pairs[from] >> 32 { last += 1 }
+        pairs[names] = (pairs[from] << 32) | (pairs[last] & 0xffffffff)
+        names += 1
+        from = last + 1
+    }
+    pairs.truncate(names)
+    pairs.sort()
+    for i in 0..names { pairs[i] = at + (pairs[i] & 0xffffffff) * GROUP_ITEM + 4 }
+    pairs
+}
