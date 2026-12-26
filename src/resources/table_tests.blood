@@ -162,6 +162,19 @@ test "a table gives the values of a resource" {
     }
 }
 
+test "a package without entries needs no key names" {
+    provide { std.sys.Host } {
+        for count in [0u32, 1] {
+            let tables = test_type(0, test_configuration(64, []), count, test_numbers([0]), test_entries())
+            let data = test_table_around(tables, [])
+            let package = Table.read(data)?.package(.None)?.content.at
+            for i in 0..4 { data[package + 276 + i] = 0 }
+            let listed: Option<str> = try names(data, "default")
+            assert listed == (if count == 0 { .Some("") } else { .None })
+        }
+    }
+}
+
 test "a sparse type keeps one place for each number" {
     provide { std.sys.Host } {
         let offsets: Vec<u8> = []

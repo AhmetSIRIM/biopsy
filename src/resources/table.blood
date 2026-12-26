@@ -238,7 +238,7 @@ priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
 pub struct Lines {
     data: [u8]
     strings: StringPool
-    keys: StringPool
+    package: Package
     entries: TypeTable
     numbered: Vec<Option<u64>>
     next_index: u64 = 0
@@ -256,7 +256,7 @@ pub fn Table.lines(table: Table, package: Package, type_name: str, configuration
         strings: read_pool(table.data, strings)?
         entries
         numbered: check_entries(table.data, entries, mut checking)?
-        keys: package.keys(table.data)?
+        package: package.clone()
         budget: TextBudget { left: LONGEST_LISTING }
         line: std.bytes.Bytes.new()
     }
@@ -277,11 +277,16 @@ priv fn Lines.next_entry(mut lines: Lines) -> Option<Entry> fails { biopsy.Failu
     .None
 }
 
+/// Appends the name of an entry. A package may lack the names if it has no entries.
+priv fn Lines.push_key(mut lines: Lines, entry: Entry) fails { biopsy.Failure } {
+    push_string(mut lines.line, lines.data, lines.package.keys(lines.data)?, entry.key)?
+}
+
 /// Moves to the name of the next resource. `false` means that there is no more.
 pub fn Lines.next_name(mut lines: Lines) -> bool fails { biopsy.Failure } {
     let .Some(entry) = lines.next_entry()? else { return false }
     lines.line.clear()
-    push_string(mut lines.line, lines.data, lines.keys, entry.key)?
+    lines.push_key(entry)?
     lines.line.push_byte('\n')
     lines.budget.spend(lines.line.len())?
     true
@@ -293,7 +298,7 @@ pub fn Lines.next_value(mut lines: Lines, name: str) -> bool needs { std.sys.Ran
     while lines.next_entry()? is .Some(entry) {
         if other_key == .Some(entry.key) { continue }
         lines.line.clear()
-        push_string(mut lines.line, lines.data, lines.keys, entry.key)?
+        lines.push_key(entry)?
         lines.budget.spend(lines.line.len())?
         if !std.bytes.eq(lines.line, name) {
             other_key = .Some(entry.key)
