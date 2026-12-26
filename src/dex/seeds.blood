@@ -1,0 +1,59 @@
+namespace biopsy.dex
+
+/// The classes and members that a ProGuard rule keeps, from a seeds file.
+pub struct Seeds {
+    text: Vec<u8>
+    key: std.crypto.SipKey
+    index: HashIndex
+    items: Vec<Seed>
+}
+
+/// A class, or a member of it. A method is written as `name(types)`.
+@derive(Copy)
+struct Seed {
+    kind: NodeKind
+    class: Span
+    member: Span
+}
+
+pub fn Seeds.read(move text: Vec<u8>, key: std.crypto.SipKey) -> Seeds {
+    let seeds = Seeds { text, key, index: HashIndex.new(), items: [] }
+    let lines = Lines {}
+    while lines.next(seeds.text) is .Some(line) {
+        let start = line.at.to_u64()
+        let end = start + line.len.to_u64()
+        let colon = std.bytes.find_byte(seeds.text, start, end, ':')
+        let class = span_between(start, colon).trimmed(seeds.text)
+        if colon == end {
+            seeds.add(Seed { kind: .Class, class, member: span_between(0, 0) })
+            continue
+        }
+        let member = span_between(colon + 1, end).trimmed(seeds.text)
+        let content = member.of(seeds.text)
+        let kind: NodeKind = if first_of(content, '(') < content.len() { .Method } else { .Field }
+        let space = first_of(content, ' ')
+        let name_at: u64 = if space < content.len() { space + 1 } else { 0 }
+        let at = member.at.to_u64()
+        seeds.add(Seed { kind, class, member: span_between(at + name_at, at + content.len()) })
+    }
+    seeds
+}
+
+priv fn Seeds.hash(seeds: Seeds, kind: NodeKind, class: [u8], member: [u8]) -> u64 {
+    let salt: u64 = match kind { .Method => 1, .Field => 2, _ => 0 }
+    mixed_hash(mixed_hash(seeds.key.hash13(class), salt), seeds.key.hash13(member))
+}
+
+priv fn Seeds.add(mut seeds: Seeds, seed: Seed) {
+    seeds.index.add(seeds.hash(seed.kind, seed.class.of(seeds.text), seed.member.of(seeds.text)))
+    seeds.items.push(seed)
+}
+
+/// Says if the file lists this class, or with a `kind` of member this member of it.
+pub fn Seeds.has(seeds: Seeds, kind: NodeKind, class: [u8], member: [u8]) -> bool {
+    let found = seeds.index.find(seeds.hash(kind, class, member)) { i =>
+        let s = seeds.items[i]
+        s.kind == kind && std.slice.eq(s.class.of(seeds.text), class) && std.slice.eq(s.member.of(seeds.text), member)
+    }
+    found != NONE
+}

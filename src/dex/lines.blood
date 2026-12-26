@@ -1,0 +1,30 @@
+namespace biopsy.dex
+
+/// Goes through the lines of a text. They end like in Java: with `\n`, `\r` or both.
+@derive(Copy)
+struct Lines {
+    at: u64 = 0
+}
+
+/// The next line without its end, or nothing at the end of the text.
+fn Lines.next(mut lines: Lines, text: [u8]) -> Option<Span> {
+    let start = lines.at
+    if start >= text.len() { return .None }
+    let end = std.bytes.find_byte2(text, start, text.len(), '\n', '\r')
+    let ends_with_both = end + 1 < text.len() && text[end] == '\r' && text[end + 1] == '\n'
+    lines.at = end + (if ends_with_both { 2 } else { 1 })
+    .Some(span_between(start, end))
+}
+
+/// Without the spaces and control characters at both ends.
+fn Span.trimmed(span: Span, text: [u8]) -> Span {
+    let at = span.at.to_u64()
+    let end = at + span.len.to_u64()
+    while at < end && text[at] <= ' ' { at += 1 }
+    while end > at && text[end - 1] <= ' ' { end -= 1 }
+    span_between(at, end)
+}
+
+/// Where `byte` first occurs in the piece, counted from its start, or its length.
+@inline
+fn first_of(piece: [u8], byte: u8) -> u64 { std.bytes.find_byte(piece, 0, piece.len(), byte) }
