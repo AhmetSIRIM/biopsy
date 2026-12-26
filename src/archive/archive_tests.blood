@@ -62,7 +62,7 @@ priv fn sample() -> Vec<u8> {
 }
 
 priv fn listing(data: [u8]) -> str needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
-    let tree = Tree.read(data, true)?
+    let tree = Tree.read(data, Wanted { packed: true, gzipped: true })?
     let walk = tree.walk()
     let out = ""
     while walk.next(tree) is .Some(id) {
@@ -119,31 +119,54 @@ test "a comment that looks like the end of an archive is skipped" {
     assert read_entries(zip([]))?.len() == 0
 }
 
-test "entries that share their bytes are refused" {
-    let data = zip([Sample { name: "a", content: Vec.filled(200, 1) }, Sample { name: "b", content: Vec.filled(200, 1) }])
-    let list = 2 * (LOCAL_SIZE + 1 + 200)
-    data[list + 20] = 255
-    data[list + 21] = 1
-    assert (try read_entries(data)).is_err()
+test "files that unpack to far more than the archive are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let samples: Vec<Sample> = []
+        for i in 0..40 { samples.push(Sample { name: "$i", content: Vec.filled(40000, 0), deflated: true }) }
+        let tree = Tree { nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }], allowance: 1000000 }
+        let added: Option<()> = try tree.add_archive(zip(samples), ROOT, Wanted { gzipped: true }, 0)
+        assert added.is_none()
+        assert listing(zip(samples))?.contains("/39")
+    }
 }
 
-test "archives and folders inside each other end at a limit" {
+test "archives inside each other end at a limit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let data: Vec<u8> = b"x"
         for _ in 0..DEEPEST_ARCHIVE + 2 { data = zip([Sample { name: "a.jar", content: data, deflated: true }]) }
         assert listing(data)?.contains("too many archives inside each other")
-        let path = "x"
-        for _ in 0..DEEPEST_FOLDER { path = "a/$path" }
-        let folders: Option<str> = try listing(zip([Sample { name: path, content: [] }]))
-        assert folders.is_none()
         let wide = zip([Sample { name: "x", content: [] }])
-        for _ in 0..7 {
+        for _ in 0..5 {
             let copies: Vec<Sample> = []
             for i in 0..12 { copies.push(Sample { name: "$i.jar", content: wide.clone(), deflated: true }) }
             wide = zip(copies)
         }
-        let listed: Option<str> = try listing(wide)
+        assert listing(wide)?.contains("too many archives inside the APK")
+    }
+}
+
+test "endless paths are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "x"
+        for _ in 0..30000 { path = "a/$path" }
+        let listed: Option<str> = try listing(zip([Sample { name: path, content: [] }]))
         assert listed.is_none()
+    }
+}
+
+test "sizes that cannot be true are refused only when they matter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = zip([Sample { name: "a", content: b"one" }, Sample { name: "b", content: b"two" }])
+        let packed_size = 2 * (LOCAL_SIZE + 1 + 3) + 20
+        data[packed_size + 3] = 200
+        assert Tree.read(data, Wanted {})?.nodes.len() == 3
+        assert read_file(data, "b")? == b"two"
+        assert (try read_file(data, "a")).is_err()
+        let sized: Option<str> = try listing(data)
+        assert sized.is_none()
+        data[packed_size + 3] = 0
+        data[packed_size + 4] = 2
+        assert (try read_file(data, "a")).is_err()
     }
 }
 
@@ -153,7 +176,7 @@ test "a file that cannot be unpacked has no download size" {
         data[LOCAL_SIZE + 1] = 7
         let refused: Option<str> = try listing(data)
         assert refused.is_none()
-        assert Tree.read(data, false)?.nodes.len() == 2
+        assert Tree.read(data, Wanted {})?.nodes.len() == 2
     }
 }
 

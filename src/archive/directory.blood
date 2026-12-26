@@ -94,12 +94,11 @@ priv fn directory_before(data: [u8], end_record: u64) -> Option<Directory> {
     .Some(Directory { at, len, shift: at - claimed })
 }
 
-/// Lists the entries of an archive in the order it stores them. Together they are not larger than
-/// the archive.
+/// Lists the entries of an archive in the order it stores them. Their sizes are what the
+/// list says and may be wrong.
 pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
     let directory = find_directory(data)?
     let entries: Vec<Entry> = []
-    let packed: u64 = 0
     let at = directory.at
     let end = directory.at + directory.len
     while at < end {
@@ -121,9 +120,6 @@ pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
         let extra_at = at + ENTRY_SIZE + name_len
         read_wide_sizes(data[extra_at..extra_at + extra_len], mut entry)
         entry.local_at = (entry.local_at.checked_add(directory.shift)) ?? std.u64.MAX
-        // Entries that share their bytes would let a small file unpack to any size.
-        if entry.packed > data.len() - packed { fail broken("its files are larger than the archive") }
-        packed += entry.packed
         entries.push(entry)
         at += size
     }
@@ -165,13 +161,34 @@ priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
     data[at..at + entry.packed]
 }
 
+/// The most bytes that reading an entry can bring into memory.
+pub fn Entry.cost(entry: Entry, data: [u8]) -> u64 {
+    let packed = std.num.min(entry.packed, data.len())
+    if entry.method == STORED { packed } else { std.num.min(entry.unpacked, packed * BEST_RATIO) }
+}
+
+/// Lends the content of an entry that is stored as it is.
+pub fn stored_content(data: [u8], entry: Entry) -> Option<[u8]> fails { biopsy.Failure } {
+    if entry.method != STORED || entry.encrypted { return .None }
+    let content = payload(data, entry)?
+    if entry.packed != entry.unpacked { fail contradicting(data, entry) }
+    .Some(content)
+}
+
+priv fn contradicting(data: [u8], entry: Entry) -> biopsy.Failure {
+    broken("the sizes of ${std.text.from_utf8_lossy(entry.name(data))} contradict each other")
+}
+
 /// Unpacks one entry.
 pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
     let packed = payload(data, entry)?
     let name = std.text.from_utf8_lossy(entry.name(data))
     if entry.encrypted { fail biopsy.Failure { message: "$name is encrypted" } }
     match entry.method {
-        STORED => packed.to_vec(),
+        STORED => {
+            if entry.packed != entry.unpacked { fail contradicting(data, entry) }
+            packed.to_vec()
+        }
         DEFLATED => {
             let most = std.num.min(entry.unpacked, LARGEST_FILE)
             let options = std.compress.deflate.Options {
@@ -179,9 +196,11 @@ pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
                 max_blocks: std.u64.MAX
                 size_hint: std.num.min(most, entry.packed * BEST_RATIO)
             }
-            try { std.compress.deflate.inflate(packed, options)? } catch {
+            let content = try { std.compress.deflate.inflate(packed, options)? } catch {
                 e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e, most)}" } }
             }
+            if content.len() != entry.unpacked { fail contradicting(data, entry) }
+            content
         }
         _ => { fail biopsy.Failure { message: "$name is packed with method ${entry.method}, which Android does not read" } }
     }
