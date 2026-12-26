@@ -30,11 +30,14 @@ pub fn Change.size(change: Change) -> i64 { (change.after ?? Amount {}).size - (
 
 pub fn Change.methods(change: Change) -> i64 { (change.after ?? Amount {}).methods - (change.before ?? Amount {}).methods }
 
-/// How much larger a file got only because it is packed in another way.
+/// How much of the change of a file comes from packing it in another way. It is never more than the
+/// whole change, and nothing if the file went in the other direction.
 pub fn Change.packing(change: Change) -> i64 {
     if change.before is .Some(old) && change.after is .Some(new) {
         if old.method != new.method || old.compare_content(new) is .Equal {
-            return change.size() - (new.content_size() - old.content_size())
+            let packing = change.size() - (new.content_size() - old.content_size())
+            if (packing > 0) != (change.size() > 0) { return 0 }
+            return if packing.abs() > change.size().abs() { change.size() } else { packing }
         }
     }
     0
