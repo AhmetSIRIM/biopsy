@@ -18,6 +18,8 @@ compare_one() {
   read -ra words <<<"${line}"
   "${BIOPSY}" "${words[@]}" "${apk}" >"${dir}/ours" 2>"${dir}/ours.err" || ours=$?
   "${APKANALYZER}" "${words[@]}" "${apk}" >"${dir}/theirs" 2>"${dir}/theirs.err" || theirs=$?
+  # A file of its own keeps the lines of parallel jobs apart.
+  exec >"${dir}/result"
   if [[ "${ours}" == "${theirs}" ]] && cmp -s "${dir}/ours" "${dir}/theirs"; then
     echo "same ${apk##*/} ${line}"
   else
@@ -31,7 +33,8 @@ export -f compare_one
 for apk in "$@"; do
   while read -r line; do printf '%s\0%s\0' "${apk}" "${line}"; done \
     < <(grep -v '^#' "${here}/commands.txt")
-done | xargs -0 -n 2 -P "${JOBS:-4}" bash -c 'compare_one "$@"' _ >"${work}/log"
+done | xargs -0 -n 2 -P "${JOBS:-4}" bash -c 'compare_one "$@"' _
+cat "${work}"/*/result >"${work}/log"
 
 grep -v '^same' "${work}/log" || true
 same="$(grep -c '^same' "${work}/log" || true)"

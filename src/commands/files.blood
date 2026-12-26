@@ -8,7 +8,7 @@ pub fn files_list(
     let with_raw = input.has("raw-size")
     let with_download = input.has("download-size")
     let files_only = input.has("files-only")
-    let tree = biopsy.archive.Tree.read(data, with_download)?
+    let tree = biopsy.archive.Tree.read(data, biopsy.archive.Wanted { packed: with_raw, gzipped: with_download })?
     let walk = tree.walk()
     while walk.next(tree) is .Some(id) {
         let node = tree.node(id)

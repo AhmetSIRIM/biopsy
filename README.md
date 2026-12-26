@@ -35,8 +35,19 @@ Different on purpose:
 
 - Error messages have their own words. Scripts should look at the exit status.
 - An unknown command ends with status 1. apkanalyzer prints its help and ends with 0.
-- A missing file is an error for `apk file-size`. apkanalyzer prints `-1` and ends with 0.
-- An APK with encrypted entries or unknown packing methods can still be listed.
+- A missing file is an error for `apk file-size` and `apk download-size`. apkanalyzer prints `-1`
+  and ends with 0.
+- `files list --download-size` fails if a file in the APK cannot be unpacked. apkanalyzer prints
+  `-1` for every file and ends with 0.
+- A file whose sizes in the archive contradict each other is an error. apkanalyzer reads it anyway.
+- `apk download-size` takes files up to 4 GiB.
+- There are limits for archives inside archives, for the length of all paths and for the work of
+  unpacking, because a small file can unfold without end. Past them you get an error, or an error
+  line in place of the content of an inner archive.
+- Global options may be repeated and may end with `--`.
+- An APK that Java refuses, for example for its file names or for bytes around it, may still be
+  read. The same goes for an archive inside it, which apkanalyzer then shows with an error line. The
+  sizes of such files can differ.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 

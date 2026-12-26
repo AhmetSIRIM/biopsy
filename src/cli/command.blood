@@ -42,7 +42,7 @@ pub fn commands() -> Vec<Command> {
 pub struct Input {
     pub human_readable: bool = false
     switches: Vec<(str, str)> = []
-    files: Vec<str> = []
+    pub files: Vec<str> = []
 }
 
 pub fn Input.has(input: Input, name: str) -> bool { input.switches.any({ s => s.0 == name }) }
@@ -74,14 +74,34 @@ priv fn find_switch(command: Command, name: str) -> Switch fails { biopsy.Failur
         if s.name == name { return s.clone() }
         if s.name.starts_with(name) { matching.push(s.clone()) }
     }
-    if matching.len() == 1 { return matching[0].clone() }
+    if name.len() > 0 && matching.len() == 1 { return matching[0].clone() }
     fail biopsy.Failure {
         message: if matching.len() == 0 { "unknown option: --$name" } else { "--$name could mean several options" }
     }
 }
 
-/// Reads the options and files of a command. They may come in any order.
-pub fn parse(command: Command, args: [str]) -> Input fails { biopsy.Failure } {
+/// Reads `-abc`, which is an option of that name or several of one letter. The rest of the word
+/// is the value of the first one that takes a value.
+priv fn find_letters(command: Command, word: str) -> Vec<(Switch, str)> fails { biopsy.Failure } {
+    let found: Vec<(Switch, str)> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let next = at + 1
+        while !word.is_char_boundary(next) { next += 1 }
+        let s = find_switch(command, word[at..next])?
+        at = next
+        if s.takes_value {
+            found.push((s, word[at..].clone()))
+            break
+        }
+        found.push((s, ""))
+    }
+    found
+}
+
+/// Reads the options and files of a command, as the option parser of apkanalyzer does. They may
+/// come in any order unless `options_first`: then all from the first other word on are files.
+pub fn parse(command: Command, args: [str], options_first: bool = false) -> Input fails { biopsy.Failure } {
     let input = Input {}
     let i: u64 = 0
     let only_files = false
@@ -90,27 +110,48 @@ pub fn parse(command: Command, args: [str]) -> Input fails { biopsy.Failure } {
         i += 1
         if only_files || arg == "-" || !arg.starts_with("-") {
             input.files.push(arg.clone())
+            if options_first { only_files = true }
             continue
         }
         if arg == "--" {
             only_files = true
             continue
         }
-        let body: str = if arg.starts_with("--") { arg[2..].clone() } else { arg[1..].clone() }
+        let is_long = arg.starts_with("--")
+        let body: str = if is_long { arg[2..].clone() } else { arg[1..].clone() }
         let equals = body.find("=") ?? body.len()
-        let s = find_switch(command, body[..equals])?
-        let value = ""
-        if equals < body.len() {
-            if !s.takes_value { fail biopsy.Failure { message: "--${s.name} takes no value" } }
-            value = body[equals + 1..].clone()
-        } else if s.takes_value {
-            if i == args.len() { fail biopsy.Failure { message: "--${s.name} needs a value" } }
-            value = args[i].clone()
-            i += 1
+        let value: str = if equals < body.len() { body[equals + 1..].clone() } else { "" }
+        let whole: Option<Switch> = try find_switch(command, body[..equals])
+        let found: Vec<(Switch, str)> = if whole is .Some(s) {
+            [(s.clone(), value)]
+        } else if is_long {
+            [(find_switch(command, body[..equals])?, value)]
+        } else {
+            find_letters(command, body)?
         }
-        input.switches.push((s.name.clone(), value))
+        for (s, given) in found {
+            // A value given to a flag is ignored, and an empty one is taken from the next word.
+            let taken = given.clone()
+            if s.takes_value && given.len() == 0 {
+                if i == args.len() { fail biopsy.Failure { message: "--${s.name} needs a value" } }
+                taken = args[i].clone()
+                i += 1
+            }
+            input.switches.push((s.name.clone(), taken))
+        }
     }
     input
+}
+
+/// Reads the options in front of the subject. What follows them is left in the files.
+pub fn parse_global(args: [str]) -> Input fails { biopsy.Failure } {
+    let options = Command {
+        subject: ""
+        verb: ""
+        help: ""
+        switches: [Switch { name: "human-readable", help: "Print sizes in human readable format." }]
+    }
+    parse(options, args, true)?
 }
 
 /// The overview that `biopsy --help` prints.
