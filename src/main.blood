@@ -56,11 +56,12 @@ priv fn run(
     let .Some(at) = found else { fail Failure { message: "unknown command: ${words[0]} ${words[1]}, see biopsy --help" } }
     let input = biopsy.cli.parse(all[at], words[2..])?
     input.human_readable = global.has("human-readable")
-    let path = input.apk()?
-    // A pipe that nobody writes to would block a normal open forever.
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    if all[at].subject == "apk" && all[at].verb == "diff" {
+        biopsy.commands.apk_diff(input, mut out)?
+        return
+    }
+    let fd = biopsy.commands.open_apk(input.apk()?)?
     defer std.sys.Fs.close_quiet(move fd)
-    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail Failure { message: "$path is not a file" } }
     let map = std.sys.Fs.mmap_ro_fd(fd)?
     defer map.close() ?? ()
     let data = map.view_of()

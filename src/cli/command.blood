@@ -21,6 +21,15 @@ pub fn commands() -> Vec<Command> {
         Command { subject: "apk", verb: "file-size", help: "Prints the file size of the APK." }
         Command { subject: "apk", verb: "download-size", help: "Prints an estimate of the download size of the APK." }
         Command {
+            subject: "apk"
+            verb: "diff"
+            help: "Prints what changed from an old APK to a new one, as Markdown."
+            switches: [
+                Switch { name: "old-mapping", takes_value: true, help: "Mapping file of R8 for the first APK." }
+                Switch { name: "new-mapping", takes_value: true, help: "Mapping file of R8 for the second APK." }
+            ]
+        }
+        Command {
             subject: "files"
             verb: "list"
             help: "Lists all files in the APK."

@@ -31,6 +31,7 @@ pub struct Entry {
     name_len: u64
     method: u16
     encrypted: bool
+    pub checksum: u32
     pub packed: u64
     pub unpacked: u64
     local_at: u64
@@ -115,6 +116,7 @@ pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
             name_len
             method: u16_at(data, at + 10)
             encrypted: (u16_at(data, at + 8) & 1) != 0
+            checksum: u32_at(data, at + 16)
             packed: u32_at(data, at + 20).to_u64()
             unpacked: u32_at(data, at + 24).to_u64()
             local_at: u32_at(data, at + 42).to_u64()

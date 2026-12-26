@@ -1,0 +1,126 @@
+namespace biopsy.diff
+
+/// How much something takes in one APK.
+@derive(Copy)
+pub struct Amount {
+    pub size: i64 = 0
+    pub methods: i64 = 0
+    /// These two tell the contents of files apart.
+    pub checksum: u32 = 0
+    pub unpacked: u64 = 0
+}
+
+priv fn Amount.compare_content(a: Amount, b: Amount) -> std.Ordering { a.checksum.cmp(b.checksum).then(a.unpacked.cmp(b.unpacked)) }
+
+pub struct Item {
+    pub name: Vec<u8>
+    pub amount: Amount
+}
+
+/// Something that differs between two APKs. One side is missing if it was added or removed.
+pub struct Change {
+    pub name: Vec<u8>
+    pub before: Option<Amount>
+    pub after: Option<Amount>
+}
+
+pub fn Change.size(change: Change) -> i64 { (change.after ?? Amount {}).size - (change.before ?? Amount {}).size }
+
+pub fn Change.methods(change: Change) -> i64 { (change.after ?? Amount {}).methods - (change.before ?? Amount {}).methods }
+
+/// Sorts items by name and adds up those with the same name.
+pub fn add_up(move items: Vec<Item>) -> Vec<Item> {
+    items.sort_by { a, b => std.slice.cmp(a.name, b.name) }
+    let sums: Vec<Item> = []
+    for item in move items {
+        if sums.len() > 0 && sums[sums.len() - 1].name == item.name {
+            let last = sums.len() - 1
+            sums[last].amount.size += item.amount.size
+            sums[last].amount.methods += item.amount.methods
+            sums[last].amount.checksum = sums[last].amount.checksum ^ item.amount.checksum
+            sums[last].amount.unpacked = sums[last].amount.unpacked.wrapping_add(item.amount.unpacked)
+        } else {
+            sums.push(item)
+        }
+    }
+    sums
+}
+
+/// Lists what differs between two lists that are sorted by name, the largest change first.
+pub fn compare(before: [Item], after: [Item]) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < before.len() || k < after.len() {
+        let order: std.Ordering = if i == before.len() {
+            .Greater
+        } else if k == after.len() {
+            .Less
+        } else {
+            std.slice.cmp(before[i].name, after[k].name)
+        }
+        match order {
+            .Less => {
+                changes.push(Change { name: before[i].name.clone(), before: .Some(before[i].amount), after: .None })
+                i += 1
+            }
+            .Greater => {
+                changes.push(Change { name: after[k].name.clone(), before: .None, after: .Some(after[k].amount) })
+                k += 1
+            }
+            .Equal => {
+                let a = before[i].amount
+                let b = after[k].amount
+                if a.size != b.size || a.methods != b.methods || !(a.compare_content(b) is .Equal) {
+                    changes.push(Change { name: after[k].name.clone(), before: .Some(a), after: .Some(b) })
+                }
+                i += 1
+                k += 1
+            }
+        }
+    }
+    changes.sort_by { a, b => b.size().abs().cmp(a.size().abs()) }
+    changes
+}
+
+/// Takes out files that only got another name, which R8 and the resource shrinker give to many, and
+/// returns how many there were.
+pub fn drop_renamed(mut changes: Vec<Change>) -> u64 {
+    let added = by_content(changes, true)
+    let removed = by_content(changes, false)
+    let renamed: Vec<bool> = Vec.filled(changes.len(), false)
+    let count: u64 = 0
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < added.len() && k < removed.len() {
+        match added[i].0.compare_content(removed[k].0) {
+            .Less => { i += 1 }
+            .Greater => { k += 1 }
+            .Equal => {
+                renamed[added[i].1] = true
+                renamed[removed[k].1] = true
+                count += 1
+                i += 1
+                k += 1
+            }
+        }
+    }
+    let at: u64 = 0
+    changes.retain { _ =>
+        at += 1
+        !renamed[at - 1]
+    }
+    count
+}
+
+/// The contents that only one side has under a name, in order, with their place in `changes`.
+priv fn by_content(changes: [Change], added: bool) -> Vec<(Amount, u64)> {
+    let found: Vec<(Amount, u64)> = []
+    for i in 0..changes.len() {
+        let one = if added { changes[i].after } else { changes[i].before }
+        let other = if added { changes[i].before } else { changes[i].after }
+        if one is .Some(amount) && other is .None { found.push((amount, i)) }
+    }
+    found.sort_by { a, b => a.0.compare_content(b.0) }
+    found
+}
