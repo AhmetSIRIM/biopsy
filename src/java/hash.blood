@@ -15,7 +15,8 @@ priv fn hash_code(text: str) -> u32 {
 }
 
 /// The order in which a Java `HashMap` or `HashSet` lists its keys, as positions in `keys`. The
-/// keys are given in the order they were added, each one once.
+/// keys are given in the order they were added, each one once. Many keys in one bucket can come in
+/// another order, because Java then keeps them as a tree.
 pub fn hash_order(keys: [str]) -> Vec<u64> {
     let buckets: u64 = 16
     while keys.len() > buckets / 4 * 3 { buckets *= 2 }
