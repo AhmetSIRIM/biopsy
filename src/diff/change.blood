@@ -30,14 +30,18 @@ pub fn Change.size(change: Change) -> i64 { (change.after ?? Amount {}).size - (
 
 pub fn Change.methods(change: Change) -> i64 { (change.after ?? Amount {}).methods - (change.before ?? Amount {}).methods }
 
-/// Whether a file changed its size because it is packed in another way.
-pub fn Change.is_repacked(change: Change) -> bool {
+/// How much larger a file got only because it is packed in another way.
+pub fn Change.packing(change: Change) -> i64 {
     if change.before is .Some(old) && change.after is .Some(new) {
-        old.method != new.method || old.compare_content(new) is .Equal
-    } else {
-        false
+        if old.method != new.method || old.compare_content(new) is .Equal {
+            return change.size() - (new.content_size() - old.content_size())
+        }
     }
+    0
 }
+
+/// The unpacked size. An APK can claim any number, so it is cut where sums of it stay far from overflow.
+priv fn Amount.content_size(amount: Amount) -> i64 { std.num.min(amount.unpacked, 1 << 36).to_i64() }
 
 /// Whether a file has other content, or only one APK has it.
 pub fn Change.has_new_content(change: Change) -> bool {
