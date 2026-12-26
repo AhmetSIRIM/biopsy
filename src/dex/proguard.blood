@@ -10,6 +10,8 @@ pub struct Proguard {
     removed: Option<Listing>
 }
 
+pub fn Proguard.has_mapping(proguard: Proguard) -> bool { proguard.mapping.is_some() }
+
 /// The files that hold it.
 pub struct ProguardFiles {
     pub mapping: Option<str> = .None

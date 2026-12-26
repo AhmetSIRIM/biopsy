@@ -1,0 +1,36 @@
+namespace biopsy.commands
+
+pub fn apk_diff(
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    if input.files.len() != 2 { fail biopsy.Failure { message: "apk diff takes two APKs, the old one first" } }
+    let before = read_contents(input.files[0], input.optional("old-mapping")?)?
+    let after = read_contents(input.files[1], input.optional("new-mapping")?)?
+    out.write_str(biopsy.diff.report(before, after))?
+}
+
+priv fn read_contents(
+    path: str,
+    mapping: Option<str>,
+) -> biopsy.diff.Contents needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let fd = open_apk(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer map.close() ?? ()
+    try { biopsy.diff.Contents.read(path, fd, map.view_of(), mapping)? } catch {
+        biopsy.Failure { message } => { fail biopsy.Failure { message: "$path: $message" } }
+        e => { fail e }
+    }
+}
+
+/// Opens a regular file. A pipe that nobody writes to would block a normal open forever.
+pub fn open_apk(path: str) -> std.os.Fd needs { std.sys.Fs } fails { biopsy.Failure, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let is_file = if (try std.sys.Fs.stat_fd(fd)) is .Ok(stat) { stat.kind is .File } else { false }
+    if !is_file {
+        std.sys.Fs.close_quiet(move fd)
+        fail biopsy.Failure { message: "$path is not a file" }
+    }
+    fd
+}
