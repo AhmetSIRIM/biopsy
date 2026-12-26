@@ -203,6 +203,15 @@ test "the last value of a name counts, at the place of the first" {
     assert (try group_places(group, 0, 0xffffffff, mut budget)).is_err()
 }
 
+test "a group with a negative number of values is empty" {
+    provide { std.sys.Host } {
+        let entries = test_entry(0, COMPLEX, test_numbers([0, 0xffffffff]))
+        let data = test_table_around(test_type(0, test_configuration(64, []), 1, test_numbers([0]), entries), [])
+        assert names(data, "default")? == "one\n"
+        assert value(data, "default", "one")? == "\n"
+    }
+}
+
 test "a sparse type keeps one place for each number" {
     provide { std.sys.Host } {
         let offsets: Vec<u8> = []

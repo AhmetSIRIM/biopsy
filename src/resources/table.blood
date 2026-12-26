@@ -257,7 +257,9 @@ priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
     }
     let key = u32_at(data, at + 4)?
     if (flags & COMPLEX) == 0 { return Entry { key, kind: .Single(read_value(data, at + 8)?) } }
-    Entry { key, kind: .Group { at: at + 16, count: u32_at(data, at + 12)? } }
+    // The number is signed in Java, and a negative one means that there are no values.
+    let count = u32_at(data, at + 12)?
+    Entry { key, kind: .Group { at: at + 16, count: if count.to_i32() < 0 { 0 } else { count } } }
 }
 
 /// Makes the lines of `resources names` or `resources value`, so that only one is in memory.
