@@ -4,6 +4,7 @@
 # JOBS is the number of commands to run at once. If CACHE names a folder, the answers of apkanalyzer
 # are kept there and used again for the same version of it, the same APK and the same command. Do
 # not change an APK during a run. Failures and commands with --proguard options are never kept.
+# Use one folder for each language and Java setup, since numbers are printed as the language wants.
 set -euo pipefail
 
 usage="usage: compare.sh BIOPSY APKANALYZER APK..."
