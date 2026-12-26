@@ -41,6 +41,12 @@ test "comments, CDATA sections and instructions are skipped" {
     assert read_facts("$HEADER<!-- a --><manifest package=\"x\" /><?a?>")?.application_id == .Some("x")
 }
 
+test "nesting has a limit" {
+    let inner = MOST_LEVELS - 1
+    assert (try facts("", "${"<b>".repeat(inner)}${"</b>".repeat(inner)}")).is_ok()
+    assert (try facts("", "${"<b>".repeat(MOST_LEVELS)}${"</b>".repeat(MOST_LEVELS)}")).is_err()
+}
+
 test "names have a limit" {
     let longest = "a".repeat(LONGEST_NAME)
     assert (try facts("", "<$longest />")).is_ok()
