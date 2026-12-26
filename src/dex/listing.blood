@@ -100,8 +100,8 @@ fn File.list(
     mut reserve: Reserve,
     proguard: Proguard,
 ) -> Listing fails { biopsy.Failure } {
-    let share = file.own_share(sharers)
-    let effort = Effort { left: share + reserve.effort }
+    let own_text = file.own_text(sharers)
+    let effort = Effort { left: file.own_effort(sharers) + reserve.effort }
     effort.spend(file.types.count + file.protos.count + file.fields.count + file.methods.count + file.classes.count)?
     let lister = Lister {
         effort
@@ -111,7 +111,7 @@ fn File.list(
             classes: []
             members: Vec.with_capacity(file.methods.count + file.fields.count)
         }
-        longest_text: std.num.min(share + reserve.text, LONGEST_TEXT)
+        longest_text: std.num.min(own_text + reserve.text, LONGEST_TEXT)
         types: Vec.with_capacity(file.types.count)
         protos: Vec.with_capacity(file.protos.count)
         mapped: []
@@ -123,7 +123,7 @@ fn File.list(
     lister.name_protos(source)?
     lister.add_all(source)?
     reserve.effort = std.num.min(reserve.effort, lister.effort.left)
-    reserve.text -= std.num.max(lister.listing.text.len(), share) - share
+    reserve.text -= std.num.max(lister.listing.text.len(), own_text) - own_text
     lister.listing
 }
 

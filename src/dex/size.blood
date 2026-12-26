@@ -22,17 +22,20 @@ pub struct Effort {
 @derive(Copy)
 struct Reserve {
     effort: u64 = 0
-    /// Names in a real app are about as long as the app itself. A small file that repeats long names
-    /// very often would fill the memory.
+    /// Names in a real app are shorter than its dex files, or somewhat longer once a mapping file
+    /// gives them back. A small file that repeats long names very often would fill the memory.
     text: u64 = 0
 }
 
 const RESERVE: Reserve = Reserve { effort: 16777216, text: 67108864 }
 
-/// The effort and the bytes of text that one dex file may use before it needs the [Reserve]: a part
-/// for its own size, and its share of all bytes, since it may use what lies in the `sharers` dex files
-/// that have the same bytes.
-fn File.own_share(file: File, sharers: u64) -> u64 { file.size * 8 + file.data.len() * 8 / sharers }
+/// The effort that one dex file may use before it needs the [Reserve]: a part for its own size, and
+/// its share of all bytes, since it may use what lies in the `sharers` dex files that have the same
+/// bytes.
+fn File.own_effort(file: File, sharers: u64) -> u64 { file.size * 8 + file.data.len() * 8 / sharers }
+
+/// The same for bytes of text. They stay in memory until all dex files are read, so there are fewer.
+fn File.own_text(file: File, sharers: u64) -> u64 { file.own_effort(sharers) / 4 }
 
 pub fn Effort.spend(mut effort: Effort, amount: u64) fails { biopsy.Failure } {
     if amount > effort.left { fail biopsy.Failure { message: "the dex files take far too much work for their size" } }
