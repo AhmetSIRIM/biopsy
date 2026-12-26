@@ -26,7 +26,7 @@ priv struct SampleMethod {
     code: Vec<u8> = []
 }
 
-priv struct SampleDex {
+struct SampleDex {
     classes: Vec<SampleClass> = []
     fields: Vec<SampleField> = []
     methods: Vec<SampleMethod> = []
@@ -45,7 +45,7 @@ priv fn put_u32(mut out: Vec<u8>, at: u64, value: u64) {
 }
 
 /// Writes a dex file. All numbers in it are below 128.
-priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> { dex.write_behind([]) }
+fn SampleDex.write(dex: SampleDex) -> Vec<u8> { dex.write_behind([]) }
 
 /// Writes a dex file behind others that share their bytes with it.
 priv fn SampleDex.write_behind(dex: SampleDex, before: [u8]) -> Vec<u8> {
@@ -224,6 +224,13 @@ priv fn second_dex() -> Vec<u8> {
     }.write()
 }
 
+priv fn names_of(found: DexFiles) -> Vec<str> fails { biopsy.Failure } {
+    let effort = found.effort
+    let names: Vec<str> = []
+    for dex in found.files { names.push(std.text.from_utf8_lossy(found.name(dex, mut effort)?)) }
+    names
+}
+
 fn apk() -> Vec<u8> {
     biopsy.archive.zip([
         biopsy.archive.Sample { name: "classes2.dex", content: second_dex(), deflated: true }
@@ -339,12 +346,12 @@ test "a dex file may be empty" {
 test "dex files are found by their content and sorted by name" {
     let data = apk()
     let found = find_dex_files(data, "sample.apk")?
-    let listed = [(std.text.from_utf8_lossy(dex.name), dex.method_count) for dex in found.files]
-    assert listed == [("assets/plugin.bin", 1), ("classes.dex", 5), ("classes2.dex", 1)]
+    assert names_of(found)? == ["assets/plugin.bin", "classes.dex", "classes2.dex"]
+    assert [dex.method_count for dex in found.files] == [1, 5, 1]
     assert (try found.select(["classes3.dex"])).is_err()
     assert (try found.select(["classes.dex", "classes.dex"])).is_err()
     found.select(["classes2.dex", "classes.dex"])?
-    assert found.files.len() == 2 && found.files[0].name == b"classes2.dex"
+    assert names_of(found)? == ["classes2.dex", "classes.dex"]
 }
 
 test "a file that begins like a dex file but is an APK is read as an APK" {
@@ -361,8 +368,7 @@ test "dex files that share an entry are numbered" {
             let data = biopsy.archive.zip([
                 biopsy.archive.Sample { name: "classes.dex", content: both.clone(), deflated }
             ])
-            let names = [std.text.from_utf8_lossy(dex.name) for dex in find_dex_files(data, "sample.apk")?.files]
-            assert names == ["classes.dex", "classes.dex/2"]
+            assert names_of(find_dex_files(data, "sample.apk")?)? == ["classes.dex", "classes.dex/2"]
             assert rows(data, ["classes.dex/2"], PackageFilter {}, no_proguard())? == """
                 Pr 0 1 8 <TOTAL>
                 Cr 0 1 8 B
@@ -446,7 +452,54 @@ test "parts that are shared too often are refused" {
         let file = File.open(data, 0)?
         assert (try file.list(1, no_proguard())).is_ok()
         let error = (try file.list(1000000, no_proguard())).err()
-        assert error is .Some(e) && e.message.contains("shared too often")
+        assert error is .Some(e) && e.message.contains("too much work")
+    }
+}
+
+/// What reading the dex files of an APK into a tree costs.
+priv fn tree_effort(data: [u8]) -> u64 needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    let found = find_dex_files(data, "sample.apk")?
+    let before = found.effort.left
+    before - PackageTree.read(data, found, no_proguard(), PackageFilter {})?.effort.left
+}
+
+priv fn copies_of(dex: [u8], count: u64) -> Vec<u8> {
+    biopsy.archive.zip([
+        biopsy.archive.Sample { name: "classes$i.dex", content: dex.to_vec() } for i in 0..count
+    ])
+}
+
+test "classes and files that repeat others cost little" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let name = "L${"a/".repeat(500)}b;"
+        let one = SampleDex { classes: [SampleClass { name: name.clone() }] }
+        let many = SampleDex { classes: [SampleClass { name: name.clone() } for _ in 0..100] }
+        assert tree_effort(many.write())? == tree_effort(one.write())? + 99 * CLASS_EFFORT
+
+        // The first file adds the nodes and sorts them. The others only find them.
+        let first = tree_effort(copies_of(first_dex(), 1))?
+        let second = tree_effort(copies_of(first_dex(), 2))? - first
+        assert second < first / 2
+        assert tree_effort(copies_of(first_dex(), 50))? == first + second * 49
+    }
+}
+
+test "the work for all dex files together is limited" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = copies_of(first_dex(), 50)
+        let needed = tree_effort(data)?
+        for left in [needed, needed - 1] {
+            let found = find_dex_files(data, "sample.apk")?
+            found.effort.left = left
+            let tree: Option<PackageTree> = try PackageTree.read(data, found, no_proguard(), PackageFilter {})
+            assert tree.is_some() == (left == needed)
+        }
+        // Each of the names counts, also when only the names are shown.
+        let found = find_dex_files(data, "sample.apk")?
+        found.effort.left = 100
+        assert (try names_of(found)).is_err()
+        found.effort.left = 1000
+        assert (try names_of(found)).is_ok()
     }
 }
 

@@ -5,8 +5,10 @@ pub fn dex_list(
     input: biopsy.cli.Input,
     mut out: std.io.StdoutWriter,
 ) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
-    for dex in biopsy.dex.find_dex_files(data, input.apk()?)?.files {
-        out.write_bytes(dex.name)?
+    let found = biopsy.dex.find_dex_files(data, input.apk()?)?
+    let effort = found.effort
+    for dex in found.files {
+        out.write_bytes(found.name(dex, mut effort)?)?
         out.write_byte('\n')?
     }
 }
@@ -18,8 +20,9 @@ pub fn dex_references(
 ) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
     let found = biopsy.dex.find_dex_files(data, input.apk()?)?
     found.select(input.all("files"))?
+    let effort = found.effort
     for dex in found.files {
-        out.write_bytes(biopsy.dex.java_path(dex.name))?
+        out.write_bytes(biopsy.dex.java_path(found.name(dex, mut effort)?))?
         out.write_str("\t${dex.method_count}\n")?
     }
 }
@@ -45,8 +48,8 @@ pub fn dex_packages(
         defined_only: input.has("defined-only")
         with_removed: input.has("show-removed")
     }
-    let left = found.longest_output(proguard)
     let tree = biopsy.dex.PackageTree.read(data, found, move proguard, filter)?
+    let effort = tree.effort
     let walk = tree.walk(filter)
     while walk.next(tree) is .Some(node) {
         let written: u64 = 0
@@ -68,10 +71,7 @@ pub fn dex_packages(
             line.push_byte('\n')
             written = line.len() - start
         }?
-        if written > left {
-            fail biopsy.Failure { message: "the names in the dex files are far too long to print them for each member" }
-        }
-        left -= written
+        effort.spend(written)?
     }
 }
 

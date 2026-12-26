@@ -55,7 +55,7 @@ struct RemovedMember {
 /// a line has an unknown form. apkanalyzer goes on without the file then, but stops if a line holds
 /// only spaces or a member has no name.
 pub fn read_usages(file: [u8], key: std.crypto.SipKey) -> Option<Listing> fails { biopsy.Failure } {
-    let listing = Listing { text: std.bytes.Bytes.with_capacity(file.len()), classes: [], members: [] }
+    let listing = Listing { text: std.bytes.Bytes.with_capacity(file.len()), type_count: 0, classes: [], members: [] }
     let classes = ClassNames.new()
     let method_classes = ClassNames.new()
     let field_classes = ClassNames.new()
@@ -107,6 +107,7 @@ pub fn read_usages(file: [u8], key: std.crypto.SipKey) -> Option<Listing> fails 
     for place in classes.places(listing.text) {
         listing.classes.push(ListedClass {
             name: classes.names[place]
+            type: listing.classes.len().to_u32()
             presence: .Removed
             size: 0
             first_member: 0
@@ -115,6 +116,7 @@ pub fn read_usages(file: [u8], key: std.crypto.SipKey) -> Option<Listing> fails 
     }
     listing.add_removed(method_classes, methods)
     listing.add_removed(field_classes, fields)
+    listing.type_count = listing.classes.len()
     .Some(listing)
 }
 
@@ -174,6 +176,7 @@ priv fn Listing.add_removed(mut listing: Listing, classes: ClassNames, members: 
         for at in first[place]..first[place + 1] { listing.members.push(members[sorted[at]].member) }
         listing.classes.push(ListedClass {
             name: classes.names[place]
+            type: listing.classes.len().to_u32()
             presence: .Used
             size: 0
             first_member

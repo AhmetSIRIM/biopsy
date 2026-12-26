@@ -131,7 +131,7 @@ test "files with unknown lines are left out" {
 test "equal lines cost no more than others" {
     let line = "com.example.Start: int counter\n"
     let seeds = Seeds.read(std.bytes.of_str(line.repeat(100000)), no_proguard().key)
-    assert seeds.items.len() == 1 && seeds.has(.Field, "com.example.Start", "counter")
+    assert seeds.items.len() == 1 && seeds.has(.Field, seeds.class_number("com.example.Start"), "counter")
     provide { std.tasks.PoolTasks } {
         let all = no_proguard()
         all.removed = read_usages(std.bytes.of_str("a.B:\n${"    int x\n".repeat(100000)}"), all.key)?
@@ -139,6 +139,32 @@ test "equal lines cost no more than others" {
         // Each line is shown, but the index knows only the first.
         assert tree.nodes.len() > 100000 && tree.index.used < 100
     }
+}
+
+test "removed members in many dex files count against the limit" {
+    provide { std.tasks.PoolTasks } {
+        let all = no_proguard()
+        all.removed = read_usages(std.bytes.of_str("a.B:\n${"    int x\n".repeat(1000)}"), all.key)?
+        let data = biopsy.archive.zip([
+            biopsy.archive.Sample { name: "classes$i.dex", content: SampleDex {}.write() } for i in 0..100
+        ])
+        let found = find_dex_files(data, "")?
+        let tree = PackageTree.read(data, found, all.clone(), PackageFilter { with_removed: true })?
+        assert tree.nodes.len() > 100000
+        // Far more would be allowed if each tiny file was a reason for it.
+        assert found.proguard_effort(all) < 1000000
+        found.effort.left = 1000000
+        let refused = (try PackageTree.read(data, found, move all, PackageFilter { with_removed: true })).err()
+        assert refused is .Some(e) && e.message.contains("too much work")
+    }
+}
+
+test "a member is a seed only with its class" {
+    let seeds = Seeds.read(SEEDS.to_vec(), no_proguard().key)
+    let start = seeds.class_number("com.example.Start")
+    assert seeds.has(.Method, start, "Start()") && !seeds.has(.Field, start, "Start()")
+    assert !seeds.has(.Method, seeds.class_number("no.Such"), "Start()")
+    assert seeds.class_number("no.Other") == NONE && !seeds.has(.Method, NONE, "Start()")
 }
 
 test "a field without modifiers loses its first letter" {

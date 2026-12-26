@@ -42,6 +42,8 @@ struct ListedClass {
     name: Span
     presence: Presence
     seed: bool = false
+    /// Its number in the list of types.
+    type: u32
     size: u64
     first_member: u64
     end_member: u64
@@ -50,6 +52,7 @@ struct ListedClass {
 /// What one dex file declares and uses, in the order in which apkanalyzer meets it.
 pub struct Listing {
     text: std.bytes.Bytes
+    type_count: u64
     classes: Vec<ListedClass>
     members: Vec<ListedMember>
 }
@@ -71,6 +74,8 @@ struct Lister {
     protos: Vec<ProtoText>
     /// For each type the number of its class in the mapping file, if there is such a file.
     mapped: Vec<u32>
+    /// The same for the seeds file.
+    seeded: Vec<u32>
     /// The name of the member at hand.
     name: std.bytes.Bytes
 }
@@ -99,6 +104,7 @@ pub fn File.list(file: File, sharers: u64, proguard: Proguard) -> Listing fails 
         effort
         listing: Listing {
             text: std.bytes.Bytes.with_capacity(file.size)
+            type_count: file.types.count
             classes: []
             members: Vec.with_capacity(file.methods.count + file.fields.count)
         }
@@ -106,6 +112,7 @@ pub fn File.list(file: File, sharers: u64, proguard: Proguard) -> Listing fails 
         types: Vec.with_capacity(file.types.count)
         protos: Vec.with_capacity(file.protos.count)
         mapped: []
+        seeded: []
         name: std.bytes.Bytes.new()
     }
     let source = Source { file, proguard }
@@ -169,6 +176,9 @@ priv fn Lister.name_types(mut lister: Lister, source: Source) fails { biopsy.Fai
         let is_valid = push_type_name(mut lister.listing.text, descriptor)
         if source.proguard.mapping is .Some(mapping) { lister.map_type(mapping, start) }
         let name = lister.span_from(start)?
+        if source.proguard.seeds is .Some(seeds) {
+            lister.seeded.push(seeds.class_number(name.of(lister.listing.text)))
+        }
         lister.types.push(if is_valid { .Some(name) } else { .None })
     }
 }
@@ -214,6 +224,7 @@ priv fn Lister.name_protos(mut lister: Lister, source: Source) fails { biopsy.Fa
         let hash: u64 = 0
         if source.proguard.mapping is .Some(mapping) {
             let return_type = lister.type_name(proto.return_type)?
+            lister.effort.spend(return_type.len.to_u64())?
             hash = mapping.types_hash(parameters.of(lister.listing.text), return_type.of(lister.listing.text))
         }
         lister.protos.push(ProtoText { return_type: proto.return_type, parameters, hash })
@@ -244,17 +255,21 @@ priv fn Lister.is_seed(
     name: Span,
     is_method: bool,
 ) -> bool fails { biopsy.Failure } {
-    let class_name = lister.type_name(class)?.of(lister.listing.text)
-    if !is_method { return seeds.has(.Field, class_name, lister.name) }
+    let class_span = lister.type_name(class)?
+    let number = lister.seeded[class]
+    if number == NONE { return false }
+    if !is_method { return seeds.has(.Field, number, lister.name) }
     if std.slice.eq(lister.name, b"<init>") {
         lister.name.clear()
+        let class_name = class_span.of(lister.listing.text)
+        lister.effort.spend(class_name.len())?
         let dot = std.bytes.rfind_byte(class_name, '.')
         lister.name.push_bytes(match dot { .Some(at) => class_name[at + 1..], .None => class_name })
     }
     let text = name.of(lister.listing.text)
     let parameters = std.bytes.rfind_byte(text, '(') ?? text.len()
     lister.name.push_bytes(text[parameters..])
-    seeds.has(.Method, class_name, lister.name)
+    seeds.has(.Method, number, lister.name)
 }
 
 priv fn Lister.add_field(
@@ -392,12 +407,20 @@ priv fn Lister.add_class(
         )?
     }
     let end_member = lister.listing.members.len()
-    let seed = lister.is_seed_class(source, name)
-    lister.listing.classes.push(ListedClass { name, presence: .Declared, seed, size, first_member, end_member })
+    let seed = lister.is_seed_class(source, class.class)
+    lister.listing.classes.push(ListedClass {
+        name
+        type: class.class.to_u32()
+        presence: .Declared
+        seed
+        size
+        first_member
+        end_member
+    })
 }
 
-priv fn Lister.is_seed_class(lister: Lister, source: Source, name: Span) -> bool {
-    match source.proguard.seeds { .Some(seeds) => seeds.has(.Class, name.of(lister.listing.text), []), .None => false }
+priv fn Lister.is_seed_class(lister: Lister, source: Source, class: u64) -> bool {
+    match source.proguard.seeds { .Some(seeds) => seeds.has(.Class, lister.seeded[class], []), .None => false }
 }
 
 /// Adds the next `count` methods and returns their size.
@@ -486,8 +509,16 @@ priv fn Lister.add_references(
         }
         let end_member = lister.listing.members.len()
         let name = lister.type_name(class)?
-        let seed = lister.is_seed_class(source, name)
-        lister.listing.classes.push(ListedClass { name, presence: .Used, seed, size: 0, first_member, end_member })
+        let seed = lister.is_seed_class(source, class)
+        lister.listing.classes.push(ListedClass {
+            name
+            type: class.to_u32()
+            presence: .Used
+            seed
+            size: 0
+            first_member
+            end_member
+        })
     }
 }
 

@@ -5,6 +5,12 @@ const DEEPEST_PACKAGE: u64 = 1000
 
 const ROOT: u32 = 0
 
+/// What finding, adding and sorting a node and going through a listed class cost, see [Effort].
+const FIND_EFFORT: u64 = 32
+const NODE_EFFORT: u64 = 128
+const SORT_EFFORT: u64 = 16
+const CLASS_EFFORT: u64 = 8
+
 /// What a node of the tree stands for.
 @derive(Copy, Eq)
 pub enum NodeKind {
@@ -50,13 +56,16 @@ pub struct PackageTree {
     removed: u32 = 4294967295
     /// Lists removed members once more with each dex file, as apkanalyzer does.
     repeats_removed: bool
+    /// The nodes of its classes, once they are known.
+    removed_nodes: Vec<u32>
+    pub effort: Effort
 }
 
-pub fn PackageTree.new(key: std.crypto.SipKey, repeats_removed: bool) -> PackageTree {
+pub fn PackageTree.new(key: std.crypto.SipKey, repeats_removed: bool, effort: Effort) -> PackageTree {
     let index = HashIndex.new()
     index.add(0)
     let root = Node { kind: .Package, text: 0, name: span_between(0, 0), parent: NONE }
-    PackageTree { listings: [], nodes: [root], index, unsorted: [], key, repeats_removed }
+    PackageTree { listings: [], nodes: [root], index, unsorted: [], key, repeats_removed, removed_nodes: [], effort }
 }
 
 priv fn PackageTree.name(tree: PackageTree, node: Node) -> [u8] { node.name.of(tree.listings[node.text].text) }
@@ -68,9 +77,15 @@ priv fn node_hash(name_hash: u64, parent: u32, kind: NodeKind) -> u64 {
 }
 
 /// Finds or adds a package or class.
-priv fn PackageTree.child(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 {
+priv fn PackageTree.child(
+    mut tree: PackageTree,
+    parent: u32,
+    kind: NodeKind,
+    text: u32,
+    name: Span,
+) -> u32 fails { biopsy.Failure } {
     let hash = tree.key.hash13(name.of(tree.listings[text].text))
-    tree.hashed_child(parent, kind, text, name, hash)
+    tree.hashed_child(parent, kind, text, name, hash)?
 }
 
 /// Finds a child of `parent` or adds it at the end. `hash` is that of its name in `text`.
@@ -81,13 +96,14 @@ priv fn PackageTree.hashed_child(
     text: u32,
     name: Span,
     hash: u64,
-) -> u32 {
+) -> u32 fails { biopsy.Failure } {
+    tree.effort.spend(FIND_EFFORT)?
     let place = node_hash(hash, parent, kind)
     let wanted = name.of(tree.listings[text].text)
     let found = tree.find_child(parent, kind, wanted, place)
     if found != NONE { return found }
     tree.index.add(place)
-    tree.append(parent, kind, text, name)
+    tree.append(parent, kind, text, name)?
 }
 
 priv fn PackageTree.find_child(tree: PackageTree, parent: u32, kind: NodeKind, name: [u8], place: u64) -> u32 {
@@ -98,12 +114,20 @@ priv fn PackageTree.find_child(tree: PackageTree, parent: u32, kind: NodeKind, n
 }
 
 /// Adds a child at the end of `parent`. The index has to know of it already.
-priv fn PackageTree.append(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 {
+priv fn PackageTree.append(
+    mut tree: PackageTree,
+    parent: u32,
+    kind: NodeKind,
+    text: u32,
+    name: Span,
+) -> u32 fails { biopsy.Failure } {
+    tree.effort.spend(NODE_EFFORT)?
     let id = tree.nodes.len().to_u32()
     tree.nodes.push(Node { kind, removed: kind is .Package, text, name, parent })
     let last = tree.nodes[parent].last_child
     if last == NONE { tree.nodes[parent].first_child = id } else { tree.nodes[last].next = id }
     tree.nodes[parent].last_child = id
+    tree.mark_unsorted(parent)
     id
 }
 
@@ -114,14 +138,15 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     let end = at + name.len.to_u64()
     let dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
     let depth: u64 = 0
+    tree.effort.spend(name.len.to_u64())?
     while dot < end {
         if depth == DEEPEST_PACKAGE { fail biopsy.Failure { message: "a class lies in too many packages" } }
-        parent = tree.child(parent, .Package, text, span_between(at, dot))
+        parent = tree.child(parent, .Package, text, span_between(at, dot))?
         at = dot + 1
         dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
         depth += 1
     }
-    tree.child(parent, .Class, text, span_between(at, end))
+    tree.child(parent, .Class, text, span_between(at, end))?
 }
 
 /// Reads the dex files found in an APK, several at once, into one tree. It is made for `filter`,
@@ -132,7 +157,8 @@ pub fn PackageTree.read(
     move proguard: Proguard,
     filter: PackageFilter,
 ) -> PackageTree needs { std.tasks.Tasks } fails { biopsy.Failure } {
-    let tree = PackageTree.new(proguard.key, filter.with_removed)
+    let tree = PackageTree.new(proguard.key, filter.with_removed, found.effort)
+    tree.effort.left += found.proguard_effort(proguard)
     let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, proguard) }
     if proguard.removed.take() is .Some(removed) {
         tree.removed = 0
@@ -154,18 +180,33 @@ priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { bi
     tree.listings.push(move listing)
     let is_first = !tree.nodes[ROOT].removed
     tree.nodes[ROOT].removed = true
-    tree.merge(text, true)?
+    let nodes: Vec<u32> = []
+    tree.merge(text, true, mut nodes)?
     tree.listings[text].classes = []
     tree.listings[text].members = []
-    if tree.removed != NONE { tree.merge(tree.removed, is_first || tree.repeats_removed)? }
-    tree.sort()
+    if tree.removed != NONE {
+        let nodes = std.mem.take(mut tree.removed_nodes)
+        tree.merge(tree.removed, is_first || tree.repeats_removed, mut nodes)?
+        tree.removed_nodes = nodes
+    }
+    tree.sort()?
 }
 
-priv fn PackageTree.merge(mut tree: PackageTree, text: u32, with_members: bool) fails { biopsy.Failure } {
+/// Adds a listing. `nodes` holds the node of each type that was met, since looking up a class means
+/// looking up all packages around it.
+priv fn PackageTree.merge(
+    mut tree: PackageTree,
+    text: u32,
+    with_members: bool,
+    mut nodes: Vec<u32>,
+) fails { biopsy.Failure } {
+    while nodes.len() < tree.listings[text].type_count { nodes.push(NONE) }
+    tree.effort.spend(tree.listings[text].classes.len() * CLASS_EFFORT)?
     for i in 0..tree.listings[text].classes.len() {
         let class = tree.listings[text].classes[i]
         let before = tree.nodes.len()
-        let id = tree.class(text, class.name)?
+        if nodes[class.type] == NONE { nodes[class.type] = tree.class(text, class.name)? }
+        let id = nodes[class.type]
         if tree.nodes.len() > before { tree.nodes[id].seed = class.seed }
         match class.presence {
             .Used => (),
@@ -183,26 +224,32 @@ priv fn PackageTree.merge(mut tree: PackageTree, text: u32, with_members: bool) 
         if !with_members { continue }
         let new_methods: u32 = 0
         for m in class.first_member..class.end_member {
-            if tree.add_member(id, text, tree.listings[text].members[m]) { new_methods += 1 }
+            if tree.add_member(id, text, tree.listings[text].members[m])? { new_methods += 1 }
         }
         tree.count_methods(id, new_methods)
     }
 }
 
 /// Adds a member of a class. Says if it is a method that counts and was not there yet.
-priv fn PackageTree.add_member(mut tree: PackageTree, class: u32, text: u32, member: ListedMember) -> bool {
+priv fn PackageTree.add_member(
+    mut tree: PackageTree,
+    class: u32,
+    text: u32,
+    member: ListedMember,
+) -> bool fails { biopsy.Failure } {
     let kind: NodeKind = if member.is_method { .Method } else { .Field }
     if member.presence is .Removed {
+        tree.effort.spend(FIND_EFFORT)?
         // The same name may come any number of times, and each one is a node.
         let place = node_hash(member.hash, class, kind)
         let is_known = tree.find_child(class, kind, member.name.of(tree.listings[text].text), place) != NONE
         if is_known { tree.index.skip(place) } else { tree.index.add(place) }
-        let node = tree.append(class, kind, text, member.name)
+        let node = tree.append(class, kind, text, member.name)?
         tree.nodes[node].removed = true
         return false
     }
     let before = tree.nodes.len()
-    let id = tree.hashed_child(class, kind, text, member.name, member.hash)
+    let id = tree.hashed_child(class, kind, text, member.name, member.hash)?
     let is_new = tree.nodes.len() > before
     let node = tree.nodes[id]
     if is_new {
@@ -224,19 +271,24 @@ priv fn PackageTree.add_member(mut tree: PackageTree, class: u32, text: u32, mem
 
 /// Adds to the number of methods of a class and all packages around it.
 priv fn PackageTree.count_methods(mut tree: PackageTree, class: u32, added: u32) {
+    if added == 0 { return }
     let id = class
     while id != NONE {
         tree.nodes[id].methods += added
-        if !tree.nodes[id].unsorted {
-            tree.nodes[id].unsorted = true
-            tree.unsorted.push(id)
-        }
+        tree.mark_unsorted(id)
         id = tree.nodes[id].parent
     }
 }
 
+/// Says that the children of a node changed. [PackageTree.sort] leaves the others alone.
+priv fn PackageTree.mark_unsorted(mut tree: PackageTree, id: u32) {
+    if tree.nodes[id].unsorted { return }
+    tree.nodes[id].unsorted = true
+    tree.unsorted.push(id)
+}
+
 /// Puts the children of changed nodes in order: more methods first, equals as they were.
-priv fn PackageTree.sort(mut tree: PackageTree) {
+priv fn PackageTree.sort(mut tree: PackageTree) fails { biopsy.Failure } {
     let changed = std.mem.take(mut tree.unsorted)
     let keys: Vec<u64> = []
     let children: Vec<u32> = []
@@ -249,6 +301,7 @@ priv fn PackageTree.sort(mut tree: PackageTree) {
             keys.push(((4294967295 - tree.nodes[child].methods.to_u64()) << 32) | children.len())
             children.push(child)
             child = tree.nodes[child].next
+            tree.effort.spend(SORT_EFFORT)?
         }
         keys.sort_u64()
         let next = NONE

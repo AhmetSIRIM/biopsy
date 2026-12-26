@@ -52,10 +52,11 @@ Different on purpose:
 - An entry that cannot be unpacked does not stop the `dex` commands, unless its name ends in `.dex`.
 - `dex list` and `dex references` read only the start of a dex file that has an entry of its own, so
   damage behind it goes unnoticed.
-- `dex packages` refuses types with impossible names, very long names, very many packages inside each
-  other, and files that share their parts far too often. Small files could take endless work.
-- `dex packages` stops with an error once it has printed far more than the dex files can explain. One
-  very long name could fill the disk.
+- `dex packages` refuses types with impossible names, very long names and very many packages inside
+  each other.
+- The `dex` commands stop with an error, maybe after a part of the output, once they have done far
+  more work than real dex files of that size need. A small file could otherwise take endless time,
+  memory and output.
 - If a ProGuard folder has several files of one kind without the usual names, biopsy takes the first
   by name. apkanalyzer takes the one that the file system lists first.
 - ProGuard files have to be regular files. Lines in them that neither ProGuard nor R8 writes may be
