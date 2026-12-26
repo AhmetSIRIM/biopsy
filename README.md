@@ -58,6 +58,8 @@ Different on purpose:
   very long name could fill the disk.
 - If a ProGuard folder has several files of one kind without the usual names, biopsy takes the first
   by name. apkanalyzer takes the one that the file system lists first.
+- ProGuard files have to be regular files. Lines in them that neither ProGuard nor R8 writes may be
+  read in another way than by apkanalyzer.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 

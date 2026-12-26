@@ -141,6 +141,28 @@ test "equal lines cost no more than others" {
     }
 }
 
+test "a field without modifiers loses its first letter" {
+    assert field_in(b"int x")? == .Some(b"nt x")
+    assert field_in("\u{f1}.B x")? == .Some(b".B x")
+    assert field_in(b"static int x")? == .Some(b"int x")
+    assert field_in("\u{f1}")?.is_none()
+}
+
+test "only regular files are read" {
+    provide { std.sys.Host } {
+        let temporary = std.test.TempDir.new()?
+        defer temporary.close_quiet()
+        let folder = temporary.path()
+        std.sys.Fs.write_atomic("$folder/mapping.txt", MAPPING)?
+        assert find_proguard_files("$folder/mapping.txt/")?.read()?.mapping.is_some()
+        assert ProguardFiles { mapping: .Some("$folder/mapping.txt/") }.read()?.mapping.is_some()
+        assert ProguardFiles { mapping: .Some(folder.clone()) }.read()?.mapping.is_none()
+        let endless: Option<Proguard> = try ProguardFiles { mapping: .Some("/dev/zero") }.read()
+        assert endless.is_none()
+        assert find_proguard_files("$folder/missing/mapping.txt")?.read()?.mapping.is_none()
+    }
+}
+
 test "the files are found by their names" {
     provide { std.sys.Host } {
         let temporary = std.test.TempDir.new()?

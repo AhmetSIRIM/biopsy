@@ -128,12 +128,19 @@ priv fn is_java_space(byte: u8) -> bool { byte == ' ' || (byte >= 9 && byte <= 1
 priv fn field_in(member: [u8]) -> Option<[u8]> fails { biopsy.Failure } {
     if member.len() == 0 { fail bad_usages("a member has no name") }
     let start: u64 = 0
+    let width = character_width(member[0])
     if std.bytes.rfind_byte(member, ' ') is .Some(last) {
-        if std.bytes.rfind_byte(member[..last], ' ') is .Some(space) { start = space }
+        if std.bytes.rfind_byte(member[..last], ' ') is .Some(space) {
+            start = space
+            width = 1
+        }
     }
-    if start == member.len() - 1 { return .None }
-    .Some(member[start + 1..])
+    if start + width >= member.len() { return .None }
+    .Some(member[start + width..])
 }
+
+/// How many bytes a character has in UTF-8, by its first byte.
+priv fn character_width(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
 
 priv fn push_without_modifiers(mut text: std.bytes.Bytes, method: [u8]) {
     let is_first = true

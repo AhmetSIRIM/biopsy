@@ -1,5 +1,7 @@
 namespace biopsy.dex
 
+const LONGEST_FILE: u64 = 2147483647
+
 /// What ProGuard or R8 wrote about an app. Each part may be missing.
 pub struct Proguard {
     key: std.crypto.SipKey
@@ -22,10 +24,13 @@ pub fn ProguardFiles.are_missing(files: ProguardFiles) -> bool {
 /// Finds the files in a folder, by their exact names or else by a word in the name. Like
 /// apkanalyzer it then takes a name with `seeds` for the usages and one with `usage` for the seeds.
 /// `path` may also be one of the files.
-pub fn find_proguard_files(path: str) -> ProguardFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn find_proguard_files(given_path: str) -> ProguardFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.text.from_utf8_lossy(java_path(given_path))
     let names: Vec<str> = []
     let folder = ""
-    let is_folder = std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .Dir
+    // A path that cannot be looked at counts as a file. Reading that fails and is reported.
+    let stat = try std.sys.Fs.stat(path)
+    let is_folder = stat is .Ok(s) && s.kind is .Dir
     if is_folder {
         folder = "$path/"
         for entry in std.sys.Fs.list(path)? {
@@ -94,13 +99,17 @@ priv fn report_left_out(path: str, reason: str) needs { std.sys.Stdio } {
 priv fn read_text(
     path: str,
 ) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { biopsy.Failure } {
-    let content = try { std.sys.Fs.read(path)? } catch {
+    let clean_path = std.text.from_utf8_lossy(java_path(path))
+    let content = try { std.sys.Fs.read_regular_bounded(clean_path, LONGEST_FILE)? } catch {
         std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail biopsy.Failure { message: "$path is not a regular file, or too large" } }
             report_left_out(path, "$kind")
             return .None
         }
     }
-    if content.len() > 2147483647 { fail biopsy.Failure { message: "$path is too large" } }
-    if std.bytes.is_valid_utf8(content) { return .Some(content) }
-    .Some(std.bytes.of_str(std.text.from_utf8_lossy(content)))
+    if std.bytes.is_valid_utf8(content) { return .Some(content.into_vec()) }
+    // Each bad byte becomes three.
+    let repaired = std.bytes.of_str(std.text.from_utf8_lossy(content))
+    if repaired.len() > LONGEST_FILE { fail biopsy.Failure { message: "$path is too large" } }
+    .Some(repaired)
 }
