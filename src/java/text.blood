@@ -1,0 +1,51 @@
+namespace biopsy.java
+
+/// The start of a character beyond 16 bits in UTF-8. Java counts it as two units.
+const FOUR_BYTES: u8 = 0xF0
+
+/// Java's `String.hashCode`. The text is UTF-8 or has the form that dex files use.
+@overflow(wrap)
+pub fn string_hash(text: [u8]) -> u32 {
+    let hash: u32 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text[i].to_u32()
+        if byte >= FOUR_BYTES.to_u32() && i + 3 < text.len() {
+            let low = low_bits(text[i + 1]) << 12 | low_bits(text[i + 2]) << 6 | low_bits(text[i + 3])
+            let above = ((byte & 7) << 18 | low) - 0x10000
+            hash = (hash * 31 + 0xD800 + (above >> 10)) * 31 + 0xDC00 + (above & 0x3FF)
+            i += 4
+        } else if byte >= 0xE0 && i + 2 < text.len() {
+            hash = hash * 31 + ((byte & 15) << 12 | low_bits(text[i + 1]) << 6 | low_bits(text[i + 2]))
+            i += 3
+        } else if byte >= 0xC0 && i + 1 < text.len() {
+            hash = hash * 31 + ((byte & 31) << 6 | low_bits(text[i + 1]))
+            i += 2
+        } else {
+            hash = hash * 31 + byte
+            i += 1
+        }
+    }
+    hash
+}
+
+@inline
+priv fn low_bits(byte: u8) -> u32 { byte.to_u32() & 63 }
+
+/// Says if `a` comes before `b` in Java's order of strings, which compares UTF-16 units. Both have
+/// the same form: UTF-8, or that of dex files.
+pub fn comes_before(a: [u8], b: [u8]) -> bool {
+    let shorter = std.num.min(a.len(), b.len())
+    for i in 0..shorter {
+        if a[i] != b[i] { return unit_rank(a[i]) < unit_rank(b[i]) }
+    }
+    a.len() < b.len()
+}
+
+/// Surrogate halves lie below the last characters of 16 bits, and dex files write a zero as two
+/// bytes.
+@inline
+priv fn unit_rank(byte: u8) -> u32 {
+    if byte == 0xC0 { return 0 }
+    if byte >= FOUR_BYTES { 0xED0 + (byte - 0xEF).to_u32() } else { byte.to_u32() * 16 }
+}

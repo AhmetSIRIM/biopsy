@@ -359,10 +359,3 @@ test "names of a dex file are turned into UTF-8" {
     push_text(mut out, [76, 0xC3, 0xA9, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0xED, 0xA0, 0xBD, 59])
     assert std.text.from_utf8_lossy(out) == "L\u{e9}\0\u{1F600}?;"
 }
-
-test "names follow the order of a Java hash map" {
-    assert java_hash(b"Lapp/Main;") == 2677520712
-    assert java_hash([76, 0xC3, 0xA9, 47, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 59]) == 2447355974
-    let names = ["LA;", "LB;", "LC;", "LQ;", "La/A;", "La/B;"]
-    assert java_map_order([java_hash(n) for n in names]) == [1, 2, 0, 3, 5, 4]
-}

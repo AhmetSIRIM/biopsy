@@ -212,9 +212,23 @@ priv fn is_constructor(name: [u8], return_type: [u8]) -> bool {
     (name.starts_with(b"<init>") || name.starts_with(b"<clinit>")) && std.slice.eq(return_type, b"void")
 }
 
+/// The fields or methods that a dex file declares in the class they belong to, in this order.
+struct Declared {
+    known: Vec<bool>
+    order: Vec<u32>
+}
+
+priv fn Declared.new(count: u64) -> Declared { Declared { known: Vec.filled(count, false), order: [] } }
+
+priv fn Declared.add(mut declared: Declared, index: u64) {
+    if declared.known[index] { return }
+    declared.known[index] = true
+    declared.order.push(index.to_u32())
+}
+
 priv fn Lister.add_all(mut lister: Lister, file: File) fails { biopsy.Failure } {
-    let declared_fields: Vec<bool> = Vec.filled(file.fields.count, false)
-    let declared_methods: Vec<bool> = Vec.filled(file.methods.count, false)
+    let declared_fields = Declared.new(file.fields.count)
+    let declared_methods = Declared.new(file.methods.count)
     for i in 0..file.classes.count {
         let class = file.class(i)?
         lister.add_class(file, class, mut declared_fields, mut declared_methods)?
@@ -232,8 +246,8 @@ priv fn Lister.add_class(
     mut lister: Lister,
     file: File,
     class: ClassDef,
-    mut declared_fields: Vec<bool>,
-    mut declared_methods: Vec<bool>,
+    mut declared_fields: Declared,
+    mut declared_methods: Declared,
 ) fails { biopsy.Failure } {
     let name = lister.type_name(class.class)?
     let size = file.class_frame_size(class)?
@@ -271,7 +285,7 @@ priv fn Lister.add_declared_methods(
     mut c: Cursor,
     class: ClassDef,
     count: u64,
-    mut declared: Vec<bool>,
+    mut declared: Declared,
 ) -> u64 fails { biopsy.Failure } {
     let total: u64 = 0
     let previous: u64 = 0
@@ -282,7 +296,7 @@ priv fn Lister.add_declared_methods(
         if repeated { continue }
         let size = file.method_size(method, mut lister.effort)?
         lister.add_method(file, method.index, true, size)?
-        if file.method(method.index)?.class == class.class { declared[method.index] = true }
+        if file.method(method.index)?.class == class.class { declared.add(method.index) }
         total += size
     }
     total
@@ -296,7 +310,7 @@ priv fn Lister.add_declared_fields(
     class: ClassDef,
     count: u64,
     move values: StaticValues,
-    mut declared: Vec<bool>,
+    mut declared: Declared,
 ) -> u64 fails { biopsy.Failure } {
     let annotations = file.field_annotations(class)?
     let total: u64 = 0
@@ -310,7 +324,7 @@ priv fn Lister.add_declared_fields(
         if repeated { continue }
         if annotations.cover(file, field.index, mut lister.effort)? { size += 8 }
         lister.add_field(file, field.index, true, size)?
-        if file.field(field.index)?.class == class.class { declared[field.index] = true }
+        if file.field(field.index)?.class == class.class { declared.add(field.index) }
         total += size
     }
     total
@@ -322,7 +336,7 @@ priv fn Lister.add_references(
     mut lister: Lister,
     file: File,
     classes: [u32],
-    declared: [bool],
+    declared: Declared,
     are_methods: bool,
 ) fails { biopsy.Failure } {
     let first: Vec<u32> = Vec.filled(file.types.count, NONE)
@@ -335,19 +349,11 @@ priv fn Lister.add_references(
         next[i] = first[class]
         first[class] = i.to_u32()
     }
-    let used: Vec<u32> = []
-    let hashes: Vec<u32> = []
-    for at in 0..classes.len() {
-        if first[classes[at]] != at { continue }
-        used.push(classes[at])
-        hashes.push(java_hash(file.type_descriptor(classes[at].to_u64())?))
-    }
-    for place in java_map_order(hashes) {
-        let class = used[place].to_u64()
+    for class in classes_in_order(file, classes, declared)? {
         let first_member = lister.listing.members.len()
         let index = first[class]
         while index != NONE {
-            if !declared[index] {
+            if !declared.known[index] {
                 if are_methods {
                     lister.add_method(file, index.to_u64(), false, REFERENCE_SIZE)?
                 } else {
@@ -357,8 +363,40 @@ priv fn Lister.add_references(
             index = next[index]
         }
         let end_member = lister.listing.members.len()
-        if end_member == first_member { continue }
         let name = lister.type_name(class)?
         lister.listing.classes.push(ListedClass { name, defined: false, size: 0, first_member, end_member })
+    }
+}
+
+/// The classes that still have members once the declared ones are taken out, in the order of the
+/// hash map that apkanalyzer keeps them in. `classes` holds the class of each member.
+priv fn classes_in_order(file: File, classes: [u32], declared: Declared) -> Vec<u64> fails { biopsy.Failure } {
+    let map = biopsy.java.HashMapOrder.new()
+    let used: Vec<u32> = []
+    let numbers: Vec<u32> = Vec.filled(file.types.count, NONE)
+    let left: Vec<u32> = Vec.filled(file.types.count, 0)
+    for class in classes {
+        left[class] += 1
+        if numbers[class] != NONE { continue }
+        numbers[class] = used.len().to_u32()
+        used.push(class)
+        map.add(biopsy.java.string_hash(file.type_descriptor(class.to_u64())?)) { a, b =>
+            type_comes_before(file, used[a], used[b])
+        }
+    }
+    for member in declared.order {
+        let class = classes[member]
+        left[class] -= 1
+        if left[class] == 0 { map.remove(numbers[class]) }
+    }
+    [used[number].to_u64() for number in map.keys()]
+}
+
+priv fn type_comes_before(file: File, a: u32, b: u32) -> bool {
+    let first = try file.type_descriptor(a.to_u64())
+    let second = try file.type_descriptor(b.to_u64())
+    match (first, second) {
+        (.Ok(x), .Ok(y)) => biopsy.java.comes_before(x, y),
+        _ => false
     }
 }
