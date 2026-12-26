@@ -22,7 +22,7 @@ pub const LARGEST_FILE: u64 = 1073741824
 /// Deflate makes nothing smaller than this.
 const BEST_RATIO: u64 = 1032
 
-const PACKED_COST: u64 = 8
+const DEFLATED_COST: u64 = 8
 
 /// One file or folder of an archive. It points into the archive and copies nothing.
 @derive(Copy)
@@ -163,12 +163,12 @@ priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
     data[at..at + entry.packed]
 }
 
-/// What reading an entry costs at most, in bytes. Packed bytes count more, because going through
-/// them takes time even if nothing comes out.
+/// What reading an entry costs at most, in bytes. Deflated bytes count more than others, because
+/// going through them takes time even if nothing comes out.
 pub fn Entry.cost(entry: Entry, data: [u8]) -> u64 {
     let packed = std.num.min(entry.packed, data.len())
-    let unpacked = if entry.method == STORED { 0 } else { std.num.min(entry.unpacked, packed * BEST_RATIO) }
-    packed * PACKED_COST + unpacked
+    if entry.method == STORED { return packed }
+    packed * DEFLATED_COST + std.num.min(entry.unpacked, packed * BEST_RATIO)
 }
 
 /// Lends the content of an entry that is stored as it is.

@@ -10,7 +10,7 @@ const MOST_PATH_BYTES: u64 = 268435456
 
 /// What reading may cost, see [Entry.cost]: this much for each byte of the archive, and a part that
 /// is free.
-const COST_RATIO: u64 = 64
+const COST_RATIO: u64 = 128
 const FREE_COST: u64 = 1073741824
 
 /// Files up to this size are packed at the same time. A larger one is packed alone, on all cores,

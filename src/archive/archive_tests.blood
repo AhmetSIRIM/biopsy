@@ -134,8 +134,34 @@ test "bytes that unpack to nothing are not free" {
     let content: Vec<u8> = Vec.filled(1000, 0)
     let data = zip([Sample { name: "a", content: content.clone(), deflated: true }, Sample { name: "b", content }])
     let entries = read_entries(data)?
-    assert entries[0].cost(data) == entries[0].packed * PACKED_COST + 1000
-    assert entries[1].cost(data) == 1000 * PACKED_COST
+    assert entries[0].cost(data) == entries[0].packed * DEFLATED_COST + 1000
+    assert entries[1].cost(data) == 1000
+}
+
+/// The tree of an archive read with an allowance and a length of paths that are partly used up.
+priv fn limited(data: [u8], allowance: u64, path_bytes: u64) -> Tree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let tree = Tree { nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }], allowance, path_bytes }
+    tree.add_archive(data, ROOT, Wanted {}, 0)?
+    tree
+}
+
+test "opening an archive inside the archive is paid for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let inner = zip([Sample { name: "x", content: [] }])
+        let len = inner.len()
+        let data = zip([Sample { name: "a.jar", content: inner.clone() }, Sample { name: "b.jar", content: inner }])
+        assert limited(data, len * 2, 0)?.nodes.count({ n => n.kind == .Error }) == 0
+        assert limited(data, len * 2 - 1, 0)?.nodes.count({ n => n.kind == .Error }) == 1
+    }
+}
+
+test "error lines count as output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = zip([Sample { name: "a.jar", content: b"broken" }])
+        assert limited(data, 1000, MOST_PATH_BYTES - 200)?.nodes.len() == 3
+        let refused: Option<Tree> = try limited(data, 1000, MOST_PATH_BYTES - 10)
+        assert refused.is_none()
+    }
 }
 
 test "archives inside each other end at a limit" {
