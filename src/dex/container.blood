@@ -1,0 +1,100 @@
+namespace biopsy.dex
+
+/// A dex file inside an APK, or a file on the disk that is one itself.
+pub struct DexFile {
+    pub name: Vec<u8>
+    /// The entry of the APK. A file that is itself a dex file has none.
+    entry: Option<biopsy.archive.Entry>
+    header_at: u64
+    /// How many methods the file declares or uses.
+    pub method_count: u64
+}
+
+/// Finds the dex files of an APK by their content, sorted by name. They may have any name and lie
+/// in any folder. `path` is the name of a file that is itself a dex file.
+pub fn find_dex_files(data: [u8], path: str) -> Vec<DexFile> fails { biopsy.Failure } {
+    if version_of(data).is_some() {
+        let file = File.open(data, 0)?
+        return [DexFile { name: java_path(path), entry: .None, header_at: 0, method_count: file.methods.count }]
+    }
+    let found: Vec<DexFile> = []
+    for entry in biopsy.archive.read_entries(data)? {
+        if !entry.is_folder(data) && entry.unpacked >= HEADER_START { add_entry(mut found, data, entry)? }
+    }
+    found.sort_by { a, b => std.slice.cmp(a.name, b.name) }
+    keep_last_of_each_name(move found)
+}
+
+/// Adds the dex files in an entry of the APK. An entry that cannot be read and is not called a dex
+/// file does not matter.
+priv fn add_entry(mut found: Vec<DexFile>, data: [u8], entry: biopsy.archive.Entry) fails { biopsy.Failure } {
+    let start: Vec<u8> = try { biopsy.archive.unpack_start(data, entry, HEADER_SIZE)? } catch {
+        e => {
+            if entry.name(data).ends_with(b".dex") { fail e }
+            return
+        }
+    }
+    if version_of(start).is_none() { return }
+    if start.len() < HEADER_SIZE { fail damaged("its header is cut off") }
+    if u32_at(start, 32)? >= entry.unpacked {
+        let method_count = u32_at(start, 88)?.to_u64()
+        found.push(DexFile { name: entry.name(data).to_vec(), entry: .Some(entry), header_at: 0, method_count })
+        return
+    }
+    let content = biopsy.archive.unpack(data, entry)?
+    let header_at: u64 = 0
+    let number: u64 = 1
+    while header_at < content.len() {
+        let file = File.open(content, header_at)?
+        let name = entry.name(data).to_vec()
+        if number > 1 { name.push_bytes("/$number") }
+        found.push(DexFile { name, entry: .Some(entry), header_at, method_count: file.methods.count })
+        header_at = file.end
+        number += 1
+    }
+}
+
+priv fn keep_last_of_each_name(move found: Vec<DexFile>) -> Vec<DexFile> {
+    let kept: Vec<DexFile> = Vec.with_capacity(found.len())
+    for dex in move found {
+        if kept.len() > 0 && std.slice.eq(kept[kept.len() - 1].name, dex.name) { kept.truncate(kept.len() - 1) }
+        kept.push(move dex)
+    }
+    kept
+}
+
+/// Takes the dex files called `names`, in that order. Without names it takes all.
+pub fn select_dex_files(move found: Vec<DexFile>, names: [str]) -> Vec<DexFile> fails { biopsy.Failure } {
+    if names.len() == 0 { return found }
+    let selected: Vec<DexFile> = []
+    for name in names {
+        if selected.any({ dex => std.slice.eq(dex.name, name) }) {
+            fail biopsy.Failure { message: "$name is given more than once" }
+        }
+        let place = found.find_index { dex => std.slice.eq(dex.name, name) }
+        let .Some(at) = place else { fail biopsy.Failure { message: "there is no dex file $name in the APK" } }
+        selected.push(found[at].clone())
+    }
+    selected
+}
+
+/// Lists what a dex file declares and uses. The hashes of the names are made with `key`.
+pub fn DexFile.list(dex: DexFile, data: [u8], key: std.crypto.SipKey) -> Listing fails { biopsy.Failure } {
+    let .Some(entry) = dex.entry else { return File.open(data, dex.header_at)?.list(key)? }
+    if biopsy.archive.stored_content(data, entry)? is .Some(content) {
+        return File.open(content, dex.header_at)?.list(key)?
+    }
+    let content = biopsy.archive.unpack(data, entry)?
+    File.open(content, dex.header_at)?.list(key)?
+}
+
+/// Writes a path as Java does, without empty parts.
+pub fn java_path(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len())
+    for i in 0..path.len() {
+        if path[i] == '/' && ((i > 0 && path[i - 1] == '/') || (i > 0 && i + 1 == path.len())) { continue }
+        out.push(path[i])
+    }
+    if out.len() > 1 && out[out.len() - 1] == '/' { out.truncate(out.len() - 1) }
+    out
+}

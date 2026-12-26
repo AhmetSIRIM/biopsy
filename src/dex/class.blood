@@ -1,0 +1,75 @@
+namespace biopsy.dex
+
+/// The offset where something would lie that a class does not have.
+const ABSENT: u64 = 0
+
+/// An entry of the list of classes. The offsets are [ABSENT] for parts the class does not have.
+@derive(Copy)
+pub struct ClassDef {
+    pub class: u64
+    pub interfaces_at: u64
+    pub annotations_at: u64
+    pub members_at: u64
+    pub values_at: u64
+}
+
+/// How many members of each kind a class declares, and where the first one lies.
+@derive(Copy)
+pub struct MemberCounts {
+    pub static_fields: u64 = 0
+    pub instance_fields: u64 = 0
+    pub direct_methods: u64 = 0
+    pub virtual_methods: u64 = 0
+}
+
+/// A field or method that a class declares. The members of one kind follow each other.
+@derive(Copy)
+pub struct Member {
+    pub index: u64
+    pub access: u32
+    /// Where the code of a method lies, [ABSENT] if it has none. A field has none.
+    pub code_at: u64 = 0
+    /// Bytes that the declaration takes.
+    pub declared_size: u64
+}
+
+pub fn File.class(file: File, index: u64) -> ClassDef fails { biopsy.Failure } {
+    let at = file.classes.item(index)?
+    ClassDef {
+        class: u32_at(file.data, at)?.to_u64()
+        interfaces_at: u32_at(file.data, at + 12)?.to_u64()
+        annotations_at: u32_at(file.data, at + 20)?.to_u64()
+        members_at: u32_at(file.data, at + 24)?.to_u64()
+        values_at: u32_at(file.data, at + 28)?.to_u64()
+    }
+}
+
+/// Reads how many members a class has. The members follow: static fields, instance fields, direct
+/// methods, virtual methods.
+pub fn Cursor.member_counts(mut c: Cursor) -> MemberCounts fails { biopsy.Failure } {
+    MemberCounts {
+        static_fields: c.uleb()?.to_u64()
+        instance_fields: c.uleb()?.to_u64()
+        direct_methods: c.uleb()?.to_u64()
+        virtual_methods: c.uleb()?.to_u64()
+    }
+}
+
+/// Reads the next field. Its number counts from `previous`, the field before it of the same kind.
+@inline
+pub fn Cursor.field(mut c: Cursor, previous: u64) -> Member fails { biopsy.Failure } {
+    let start = c.at
+    let index = previous + c.uleb()?.to_u64()
+    let access = c.uleb()?
+    Member { index, access, declared_size: c.at - start }
+}
+
+/// Reads the next method. Its number counts from `previous`, the method before it of the same kind.
+@inline
+pub fn Cursor.method(mut c: Cursor, previous: u64) -> Member fails { biopsy.Failure } {
+    let start = c.at
+    let index = previous + c.uleb()?.to_u64()
+    let access = c.uleb()?
+    let code_at = c.uleb()?.to_u64()
+    Member { index, access, code_at, declared_size: c.at - start }
+}

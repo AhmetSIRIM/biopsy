@@ -1,0 +1,357 @@
+namespace biopsy.dex
+
+priv struct SampleClass {
+    name: str
+    interfaces: Vec<u16> = []
+    /// Numbers of the members in the lists of the file.
+    static_fields: Vec<u64> = []
+    instance_fields: Vec<u64> = []
+    methods: Vec<u64> = []
+    /// How many values follow, and the values themselves.
+    values: Vec<u8> = []
+    annotated_field: Option<u32> = .None
+}
+
+priv struct SampleField {
+    class: str
+    name: str
+    value_type: str = "I"
+}
+
+priv struct SampleMethod {
+    class: str
+    name: str
+    result: str = "V"
+    parameters: Vec<str> = []
+    code: Vec<u8> = []
+}
+
+priv struct SampleDex {
+    classes: Vec<SampleClass> = []
+    fields: Vec<SampleField> = []
+    methods: Vec<SampleMethod> = []
+}
+
+priv fn number_of(mut names: Vec<str>, name: str) -> u32 {
+    if names.find_index({ n => n == name }) is .Some(at) { return at.to_u32() }
+    names.push(name.clone())
+    (names.len() - 1).to_u32()
+}
+
+priv fn put_u32(mut out: Vec<u8>, at: u64, value: u64) {
+    for i in 0..4 { out[at + i] = ((value >> (i * 8)) & 255).to_u8() }
+}
+
+/// Writes a dex file. All names in it are shorter than 128 bytes, all numbers below 128.
+priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> {
+    let types: Vec<str> = []
+    for class in dex.classes { let _ = number_of(mut types, class.name) }
+    for field in dex.fields {
+        let _ = number_of(mut types, field.class)
+        let _ = number_of(mut types, field.value_type)
+    }
+    for method in dex.methods {
+        let _ = number_of(mut types, method.class)
+        let _ = number_of(mut types, method.result)
+        for p in method.parameters { let _ = number_of(mut types, p) }
+    }
+    let strings = types.clone()
+    for field in dex.fields { let _ = number_of(mut strings, field.name) }
+    for method in dex.methods { let _ = number_of(mut strings, method.name) }
+
+    let counts = [strings.len(), types.len(), dex.methods.len(), dex.fields.len(), dex.methods.len(), dex.classes.len()]
+    let item_sizes: [u64; 6] = [4, 4, 12, 8, 8, 32]
+    let starts: Vec<u64> = []
+    let at: u64 = 112
+    for i in 0..6 {
+        starts.push(at)
+        at += counts[i] * item_sizes[i]
+    }
+    let out: Vec<u8> = Vec.filled(at, 0)
+    put_u32(mut out, 0, 0x0A786564)
+    put_u32(mut out, 4, 0x00353330)
+    for i in 0..6 {
+        put_u32(mut out, 56 + i * 8, counts[i])
+        put_u32(mut out, 60 + i * 8, starts[i])
+    }
+    put_u32(mut out, 36, 112)
+    put_u32(mut out, 40, 0x12345678)
+    for i in 0..strings.len() {
+        put_u32(mut out, starts[0] + i * 4, out.len())
+        out.push(strings[i].len().to_u8())
+        out.push_bytes(strings[i])
+        out.push(0)
+    }
+    for i in 0..types.len() { put_u32(mut out, starts[1] + i * 4, i) }
+    for i in 0..dex.fields.len() {
+        let field = dex.fields[i]
+        let class = number_of(mut types, field.class).to_u64()
+        put_u32(mut out, starts[3] + i * 8, class | (number_of(mut types, field.value_type).to_u64() << 16))
+        put_u32(mut out, starts[3] + i * 8 + 4, number_of(mut strings, field.name).to_u64())
+    }
+    let codes: Vec<u64> = []
+    for i in 0..dex.methods.len() {
+        let method = dex.methods[i]
+        put_u32(mut out, starts[4] + i * 8, number_of(mut types, method.class).to_u64() | (i << 16))
+        put_u32(mut out, starts[4] + i * 8 + 4, number_of(mut strings, method.name).to_u64())
+        put_u32(mut out, starts[2] + i * 12 + 4, number_of(mut types, method.result).to_u64())
+        while out.len() % 4 != 0 { out.push(0) }
+        if method.parameters.len() > 0 {
+            put_u32(mut out, starts[2] + i * 12 + 8, out.len())
+            out.push_u32_le(method.parameters.len().to_u32())
+            for p in method.parameters { out.push_u16_le(number_of(mut types, p).to_u16()) }
+            while out.len() % 4 != 0 { out.push(0) }
+        }
+        codes.push(if method.code.len() == 0 { 0 } else { out.len() })
+        out.push_bytes(method.code)
+    }
+    for i in 0..dex.classes.len() {
+        let class = dex.classes[i]
+        let entry = starts[5] + i * 32
+        while out.len() % 4 != 0 { out.push(0) }
+        put_u32(mut out, entry, number_of(mut types, class.name).to_u64())
+        put_u32(mut out, entry + 8, 4294967295)
+        put_u32(mut out, entry + 16, 4294967295)
+        if class.interfaces.len() > 0 {
+            put_u32(mut out, entry + 12, out.len())
+            out.push_u32_le(class.interfaces.len().to_u32())
+            for type in class.interfaces { out.push_u16_le(type) }
+            while out.len() % 4 != 0 { out.push(0) }
+        }
+        if class.annotated_field is .Some(field) {
+            let set = out.len()
+            out.push_u32_le(1)
+            out.push_u32_le((set + 8).to_u32())
+            out.push_u32_le(1)
+            put_u32(mut out, entry + 20, out.len())
+            for word in [0u32, 1, 0, 0, field, set.to_u32()] { out.push_u32_le(word) }
+        }
+        if class.values.len() > 0 {
+            put_u32(mut out, entry + 28, out.len())
+            out.push_bytes(class.values)
+        }
+        if class.static_fields.len() + class.instance_fields.len() + class.methods.len() == 0 { continue }
+        put_u32(mut out, entry + 24, out.len())
+        out.push(class.static_fields.len().to_u8())
+        out.push(class.instance_fields.len().to_u8())
+        out.push(class.methods.len().to_u8())
+        out.push(0)
+        for list in [class.static_fields.view_of(), class.instance_fields.view_of()] {
+            let previous: u64 = 0
+            for index in list {
+                out.push((index - previous).to_u8())
+                out.push(1)
+                previous = index
+            }
+        }
+        let previous: u64 = 0
+        for index in class.methods {
+            out.push((index - previous).to_u8())
+            out.push(1)
+            out.push((codes[index] & 127).to_u8() | 128)
+            out.push((codes[index] >> 7 & 127).to_u8() | 128)
+            out.push((codes[index] >> 14).to_u8())
+            previous = index
+        }
+    }
+    // The map: a list of all parts, left empty.
+    while out.len() % 4 != 0 { out.push(0) }
+    put_u32(mut out, 52, out.len())
+    out.push_u32_le(0)
+    let size = out.len()
+    put_u32(mut out, 32, size)
+    out
+}
+
+/// The code of a method: two instructions of 16 bits, and a handler around them if `caught`.
+priv fn code(caught: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(1)
+    out.push_u16_le(0)
+    out.push_u16_le(if caught { 1 } else { 0 })
+    out.push_u32_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(917504)
+    // One range; its handlers follow the byte with the number of lists: one type and a catch-all.
+    if caught { out.push_bytes([0, 0, 0, 0, 2, 0, 1, 0, 1, 127, 0, 0, 0]) }
+    out
+}
+
+priv fn first_dex() -> Vec<u8> {
+    SampleDex {
+        classes: [
+            SampleClass {
+                name: "Lapp/Main;"
+                interfaces: [0]
+                static_fields: [0, 1]
+                instance_fields: [2]
+                methods: [0, 1]
+                // Two values: the number 300 and an array of true and null.
+                values: [2, 0x24, 44, 1, 0x1c, 2, 0x3f, 0x1e]
+                annotated_field: .Some(1)
+            }
+            SampleClass { name: "Lapp/Empty;" }
+        ]
+        fields: [
+            SampleField { class: "Lapp/Main;", name: "count" }
+            SampleField { class: "Lapp/Main;", name: "names", value_type: "[[Ljava/lang/String;" }
+            SampleField { class: "Lapp/Main;", name: "self", value_type: "Lapp/Main;" }
+            SampleField { class: "Llib/Other;", name: "flag", value_type: "Z" }
+        ]
+        methods: [
+            SampleMethod { class: "Lapp/Main;", name: "<init>", code: code(false) }
+            SampleMethod { class: "Lapp/Main;", name: "run", result: "J", parameters: ["I", "[B"], code: code(true) }
+            SampleMethod { class: "Llib/Other;", name: "call", parameters: ["Lapp/Main;"] }
+            SampleMethod { class: "Llib/Other;", name: "<init>" }
+            SampleMethod { class: "LTop;", name: "x" }
+        ]
+    }.write()
+}
+
+/// Declares a class that [first_dex] only uses.
+priv fn second_dex() -> Vec<u8> {
+    SampleDex {
+        classes: [SampleClass { name: "Llib/Other;", methods: [0] }]
+        methods: [SampleMethod { class: "Llib/Other;", name: "call", parameters: ["Lapp/Main;"], code: code(false) }]
+    }.write()
+}
+
+priv fn apk() -> Vec<u8> {
+    biopsy.archive.zip([
+        biopsy.archive.Sample { name: "classes2.dex", content: second_dex(), deflated: true }
+        biopsy.archive.Sample { name: "readme.txt", content: b"dex" }
+        biopsy.archive.Sample { name: "classes.dex", content: first_dex() }
+        biopsy.archive.Sample { name: "assets/plugin.bin", content: second_dex() }
+    ])
+}
+
+priv fn rows(
+    data: [u8],
+    names: [str],
+    defined_only: bool,
+) -> str needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let files = select_dex_files(find_dex_files(data, "sample.dex")?, names)?
+    let tree = PackageTree.read(data, files)?
+    let walk = tree.walk(defined_only)
+    let out = std.bytes.Bytes.new()
+    while walk.next(tree) is .Some(node) {
+        out.push_str(match node.kind { .Package => "P", .Class => "C", .Method => "M", .Field => "F" })
+        out.push_str(if node.defined { "d" } else { "r" })
+        out.push_str(" ${node.defined_methods} ${node.methods} ${node.size} ")
+        walk.push_full_name(tree, mut out)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "a dex file is shown as a tree with the sizes of all parts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert rows(first_dex(), [], false)? == """
+            Pd 2 5 255 <TOTAL>
+            Pd 2 2 223 app
+            Cd 2 2 187 app.Main
+            Md 1 1 33 app.Main <init>()
+            Md 1 1 46 app.Main long run(int,byte[])
+            Fd 0 0 13 app.Main int count
+            Fd 0 0 22 app.Main java.lang.String[][] names
+            Fd 0 0 10 app.Main app.Main self
+            Cd 0 0 36 app.Empty
+            Pr 0 2 24 lib
+            Cr 0 2 24 lib.Other
+            Mr 0 1 8 lib.Other void call(app.Main)
+            Mr 0 1 8 lib.Other <init>()
+            Fr 0 0 8 lib.Other boolean flag
+            Cr 0 1 8 Top
+            Mr 0 1 8 Top void x()
+
+            """
+    }
+}
+
+test "classes from several dex files are joined" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert rows(apk(), ["classes.dex", "classes2.dex"], false)? == """
+            Pd 3 5 344 <TOTAL>
+            Pd 2 2 223 app
+            Cd 2 2 187 app.Main
+            Md 1 1 33 app.Main <init>()
+            Md 1 1 46 app.Main long run(int,byte[])
+            Fd 0 0 13 app.Main int count
+            Fd 0 0 22 app.Main java.lang.String[][] names
+            Fd 0 0 10 app.Main app.Main self
+            Cd 0 0 36 app.Empty
+            Pd 1 2 113 lib
+            Cd 1 2 113 lib.Other
+            Md 1 1 41 lib.Other void call(app.Main)
+            Mr 0 1 8 lib.Other <init>()
+            Fr 0 0 8 lib.Other boolean flag
+            Cr 0 1 8 Top
+            Mr 0 1 8 Top void x()
+
+            """
+    }
+}
+
+test "only definitions are shown on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert rows(apk(), ["classes.dex"], true)? == """
+            Pd 2 5 255 <TOTAL>
+            Pd 2 2 223 app
+            Cd 2 2 187 app.Main
+            Md 1 1 33 app.Main <init>()
+            Md 1 1 46 app.Main long run(int,byte[])
+            Fd 0 0 13 app.Main int count
+            Fd 0 0 22 app.Main java.lang.String[][] names
+            Fd 0 0 10 app.Main app.Main self
+            Cd 0 0 36 app.Empty
+
+            """
+    }
+}
+
+test "dex files are found by their content and sorted by name" {
+    let data = apk()
+    let found = find_dex_files(data, "sample.apk")?
+    let listed = [(std.text.from_utf8_lossy(dex.name), dex.method_count) for dex in found]
+    assert listed == [("assets/plugin.bin", 1), ("classes.dex", 5), ("classes2.dex", 1)]
+    let selected = select_dex_files(found.clone(), ["classes2.dex", "classes.dex"])?
+    assert selected.len() == 2 && selected[0].name == b"classes2.dex"
+    assert (try select_dex_files(found.clone(), ["classes3.dex"])).is_err()
+    assert (try select_dex_files(found.clone(), ["classes.dex", "classes.dex"])).is_err()
+}
+
+test "damaged dex files are refused or read, but never crash" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = first_dex()
+        let state = seed * 7919 + 1
+        let read: u64 = 0
+        let refused: u64 = 0
+        for round in 0..1500 {
+            let data = whole.clone()
+            for _ in 0..round % 4 + 1 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = 44 + (state >> 8) % (data.len() - 44)
+                state = (state * 1103515245 + 12345) & 2147483647
+                let kind = state >> 28
+                data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { ((state >> 16) & 255).to_u8() }
+            }
+            if round % 5 == 0 { data.truncate(44 + (state >> 8) % (data.len() - 44)) }
+            let listed: Option<str> = try rows(data, [], false)
+            if listed.is_some() { read += 1 } else { refused += 1 }
+        }
+        assert read > 0 && refused > 0
+    }
+}
+
+test "names of a dex file are turned into UTF-8" {
+    let out = std.bytes.Bytes.new()
+    push_text(mut out, [76, 0xC3, 0xA9, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0xED, 0xA0, 0xBD, 59])
+    assert std.text.from_utf8_lossy(out) == "L\u{e9}\0\u{1F600}?;"
+}
+
+test "names follow the order of a Java hash map" {
+    assert java_hash(b"Lapp/Main;") == 2677520712
+    assert java_hash([76, 0xC3, 0xA9, 47, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 59]) == 2447355974
+    let names = ["LA;", "LB;", "LC;", "LQ;", "La/A;", "La/B;"]
+    assert java_map_order([java_hash(n) for n in names]) == [1, 2, 0, 3, 5, 4]
+}
