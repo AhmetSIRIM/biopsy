@@ -59,7 +59,6 @@ pub fn find_dex_files(data: [u8], path: str) -> DexFiles fails { biopsy.Failure 
             if version_of(data).is_none() { fail e }
             let file = File.open(data, 0)?
             found.names.push(java_path(path))
-            found.effort.left += file.size * EFFORT_RATIO
             found.files.push(DexFile {
                 name: 0
                 place: .Whole
@@ -67,14 +66,15 @@ pub fn find_dex_files(data: [u8], path: str) -> DexFiles fails { biopsy.Failure 
                 size: file.size
                 method_count: file.methods.count
             })
+            found.effort.left += size_effort(found.files)
             return found
         }
     }
     for entry in entries {
         if !entry.is_folder(data) && entry.unpacked >= HEADER_START { found.add_entry(data, entry)? }
     }
-    for dex in found.files { found.effort.left += dex.size * EFFORT_RATIO }
     found.sort()?
+    found.effort.left += size_effort(found.files)
     found
 }
 
@@ -107,7 +107,7 @@ priv fn DexFiles.add_entry(
     found.names.push(entry.name(data).to_vec())
     if u32_at(start, 32)? >= entry.unpacked {
         let method_count = u32_at(start, 88)?.to_u64()
-        found.files.push(DexFile { name, place: .Entry(entry), header_at: 0, size: entry.unpacked, method_count })
+        found.files.push(DexFile { name, place: .Entry(entry), header_at: 0, size: entry.most_content(data), method_count })
     } else if biopsy.archive.stored_content(data, entry)? is .Some(content) {
         found.add_container(content, name, .Entry(entry))?
     } else {
@@ -199,6 +199,13 @@ priv fn DexFiles.sort(mut found: DexFiles) fails { biopsy.Failure } {
     found.effort = effort
 }
 
+/// What dex files add to [DexFiles.effort] by their size.
+priv fn size_effort(files: [DexFile]) -> u64 {
+    let effort: u64 = 0
+    for dex in files { effort += dex.size * EFFORT_RATIO }
+    effort
+}
+
 /// Keeps the dex files called `names`, in that order. Without names it keeps all.
 pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure } {
     if names.len() == 0 { return }
@@ -211,6 +218,8 @@ pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure
         let .Some(at) = place else { fail biopsy.Failure { message: "there is no dex file $name in the APK" } }
         selected.push(found.files[at].clone())
     }
+    found.effort.left -= size_effort(found.files)
+    found.effort.left += size_effort(selected)
     found.files = selected
 }
 
@@ -221,16 +230,17 @@ fn DexFiles.list(
     data: [u8],
     key: std.crypto.SipKey,
 ) -> Listing fails { biopsy.Failure } {
+    let company = Company { files: found.files.len(), sharers: dex.sharers }
     let entry = match dex.place {
-        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, key)? }
-        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, key)? }
+        .Whole => { return File.open(data, dex.header_at)?.list(company, key)? }
+        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(company, key)? }
         .Entry(e) => e
     }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(dex.sharers, key)?
+        return File.open(content, dex.header_at)?.list(company, key)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(dex.sharers, key)?
+    File.open(content, dex.header_at)?.list(company, key)?
 }
 
 /// Writes a path as Java does, without empty parts.

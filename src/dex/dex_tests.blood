@@ -444,8 +444,8 @@ test "parts that are shared too often are refused" {
         put_u32(mut data, 32, 120)
         let file = File.open(data, 0)?
         let key = std.crypto.SipKey.random()?
-        assert (try file.list(1, key)).is_ok()
-        let error = (try file.list(1000000, key)).err()
+        assert (try file.list(Company {}, key)).is_ok()
+        let error = (try file.list(Company { files: 1000000, sharers: 1000000 }, key)).err()
         assert error is .Some(e) && e.message.contains("too much work")
     }
 }
@@ -494,6 +494,50 @@ test "the work for all dex files together is limited" {
         assert (try names_of(found)).is_err()
         found.effort.left = 1000
         assert (try names_of(found)).is_ok()
+    }
+}
+
+test "only bytes that can be there allow work" {
+    let small = second_dex()
+    let liar = small.clone()
+    put_u32(mut liar, 32, 0x7FFFFFFF)
+    let data = biopsy.archive.zip([
+        biopsy.archive.Sample { name: "classes.dex", content: small.clone() }
+        biopsy.archive.Sample { name: "liar.dex", content: liar, deflated: true }
+    ])
+    let expected = find_dex_files(data, "sample.apk")?
+    // The archive claims almost two gigabytes for the last entry, and so does its header.
+    let entry_at = std.bytes.rfind(data, b"PK\x01\x02") ?? 0
+    put_u32(mut data, entry_at + 24, 0x7FFFFFFF)
+    let found = find_dex_files(data, "sample.apk")?
+    assert found.files.len() == 2
+    assert found.effort.left - expected.effort.left < small.len() * 1100 * EFFORT_RATIO
+    // A file that is not read allows nothing.
+    found.select(["classes.dex"])?
+    expected.select(["classes.dex"])?
+    assert found.effort.left == expected.effort.left
+    assert found.effort.left <= FREE_TOTAL_EFFORT + small.len() * EFFORT_RATIO
+}
+
+test "many dex files share one free part of text" {
+    provide { std.sys.Host } {
+        // Each parameter repeats a type name of a hundred letters.
+        let class = "L${"a".repeat(100)};"
+        let parameters = [class.clone() for _ in 0..100]
+        let methods: Vec<SampleMethod> = []
+        for _ in 0..100 {
+            methods.push(SampleMethod { class: class.clone(), name: "a", parameters: parameters.clone() })
+        }
+        let data = SampleDex { methods }.write()
+        // All protos use the first list of parameters, which makes the file small.
+        let protos_at = File.open(data, 0)?.protos.at
+        let list_at = u32_at(data, protos_at + 8)?.to_u64()
+        for i in 0..100 { put_u32(mut data, protos_at + i * 12 + 8, list_at) }
+        put_u32(mut data, 32, 2000)
+        let key = std.crypto.SipKey.random()?
+        let changed = File.open(data, 0)?
+        assert (try changed.list(Company {}, key)).is_ok()
+        assert (try changed.list(Company { files: 1000, sharers: 1000 }, key)).is_err()
     }
 }
 
