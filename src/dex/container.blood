@@ -9,6 +9,12 @@ const FREE_COST: u64 = 1073741824
 const EFFORT_RATIO: u64 = 8
 const FREE_TOTAL_EFFORT: u64 = 268435456
 
+/// The line of a removed member is short for a whole node.
+const REMOVED_EFFORT_RATIO: u64 = 32
+
+/// An app is split into several dex files only if one gets full, far beyond this size.
+const REAL_DEX_SIZE: u64 = 1048576
+
 /// A dex file inside an APK, or a file on the disk that is one itself.
 pub struct DexFile {
     /// Which of [DexFiles.names] it has, and its number among the dex files in one entry.
@@ -223,35 +229,48 @@ pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure
     found.files = selected
 }
 
+/// What the files of ProGuard add to [DexFiles.effort].
+fn DexFiles.proguard_effort(found: DexFiles, proguard: Proguard) -> u64 {
+    let effort: u64 = 0
+    if proguard.mapping is .Some(mapping) { effort += mapping.text.len() * EFFORT_RATIO }
+    if proguard.removed is .Some(removed) {
+        // Removed members come again with each dex file. A crowd of tiny files is no reason for more.
+        let all: u64 = 0
+        for dex in found.files { all += dex.size }
+        effort += removed.text.len() * REMOVED_EFFORT_RATIO * std.num.min(found.files.len(), all / REAL_DEX_SIZE + 1)
+    }
+    effort
+}
+
 /// Lists what one of the dex files declares and uses, see [File.list].
 fn DexFiles.list(
     found: DexFiles,
     dex: DexFile,
     data: [u8],
     mut reserve: Reserve,
-    key: std.crypto.SipKey,
+    proguard: Proguard,
 ) -> Listing fails { biopsy.Failure } {
     let entry = match dex.place {
-        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, mut reserve, key)? }
-        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, mut reserve, key)? }
+        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, mut reserve, proguard)? }
+        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, mut reserve, proguard)? }
         .Entry(e) => e
     }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, key)?
+        return File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, proguard)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, key)?
+    File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, proguard)?
 }
 
 /// Lists all dex files, several at once.
 fn DexFiles.list_all(
     found: DexFiles,
     data: [u8],
-    key: std.crypto.SipKey,
+    proguard: Proguard,
 ) -> Vec<Listing> needs { std.tasks.Tasks } fails { biopsy.Failure } {
     let results = std.tasks.par_map_dynamic(found.files, 1) { dex =>
         let nothing = Reserve {}
-        try found.list(dex, data, mut nothing, key)
+        try found.list(dex, data, mut nothing, proguard)
     }
     let reserve = RESERVE
     let listings: Vec<Listing> = Vec.with_capacity(results.len())
@@ -261,7 +280,7 @@ fn DexFiles.list_all(
             .Ok(listing) => move listing,
             // The file may need the reserve. One after the other the files get it in the same order
             // each time. A file with another fault fails once more.
-            .Err(_) => found.list(found.files[at], data, mut reserve, key)?,
+            .Err(_) => found.list(found.files[at], data, mut reserve, proguard)?,
         })
         at += 1
     }

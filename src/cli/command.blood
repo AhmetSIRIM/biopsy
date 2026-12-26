@@ -49,7 +49,32 @@ pub fn commands() -> Vec<Command> {
             help: "Prints the tree of packages, classes, methods and fields."
             switches: [
                 Switch { name: "defined-only", help: "Only include what the APK defines." }
-                Switch { name: "files", takes_value: true, help: "Dex file to include, may be repeated. Default: all." }
+                Switch {
+                    name: "files"
+                    takes_value: true
+                    help: "Dex file to include, may be repeated. Default: all."
+                }
+                Switch {
+                    name: "proguard-folder"
+                    takes_value: true
+                    help: "Folder with the files that ProGuard or R8 wrote."
+                }
+                Switch {
+                    name: "proguard-mappings"
+                    takes_value: true
+                    help: "Mapping file, to show the original names."
+                }
+                Switch {
+                    name: "proguard-seeds"
+                    takes_value: true
+                    help: "Seeds file, to mark what a rule keeps with k."
+                }
+                Switch {
+                    name: "proguard-usages"
+                    takes_value: true
+                    help: "Usages file, to know what was removed."
+                }
+                Switch { name: "show-removed", help: "Include removed classes and members, marked with x." }
             ]
         }
         Command { subject: "manifest", verb: "print", help: "Prints the manifest as XML." }

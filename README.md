@@ -72,6 +72,10 @@ Different on purpose:
   that more than 1 GiB would be read.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.
+- If a ProGuard folder has several files of one kind without the usual names, biopsy takes the first
+  by name. apkanalyzer takes the one that the file system lists first.
+- ProGuard files have to be regular files. Lines in them that neither ProGuard nor R8 writes may be
+  read in another way than by apkanalyzer.
 
 ## License
 

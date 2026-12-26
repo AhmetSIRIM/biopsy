@@ -1,0 +1,84 @@
+namespace biopsy.dex
+
+/// The classes and members that a ProGuard rule keeps, from a seeds file.
+pub struct Seeds {
+    text: Vec<u8>
+    key: std.crypto.SipKey
+    by_class: HashIndex
+    classes: Vec<Span>
+    index: HashIndex
+    items: Vec<Seed>
+}
+
+/// A class, or a member of it. A method is written as `name(types)`.
+@derive(Copy)
+struct Seed {
+    kind: NodeKind
+    /// Its number in [Seeds.classes].
+    class: u32
+    member: Span
+}
+
+pub fn Seeds.read(move text: Vec<u8>, key: std.crypto.SipKey) -> Seeds {
+    let seeds = Seeds {
+        text
+        key
+        by_class: HashIndex.new()
+        classes: []
+        index: HashIndex.new()
+        items: []
+    }
+    let lines = Lines {}
+    while lines.next(seeds.text) is .Some(line) {
+        let start = line.at.to_u64()
+        let end = start + line.len.to_u64()
+        let colon = std.bytes.find_byte(seeds.text, start, end, ':')
+        let class = span_between(start, colon).trimmed(seeds.text)
+        if colon == end {
+            seeds.add(.Class, class, span_between(0, 0))
+            continue
+        }
+        let member = span_between(colon + 1, end).trimmed(seeds.text)
+        let content = member.of(seeds.text)
+        let kind: NodeKind = if first_of(content, '(') < content.len() { .Method } else { .Field }
+        let space = first_of(content, ' ')
+        let name_at: u64 = if space < content.len() { space + 1 } else { 0 }
+        let at = member.at.to_u64()
+        seeds.add(kind, class, span_between(at + name_at, at + content.len()))
+    }
+    seeds
+}
+
+priv fn Seeds.hash(seeds: Seeds, kind: NodeKind, class: u32, member: [u8]) -> u64 {
+    let salt: u64 = match kind { .Method => 1, .Field => 2, _ => 0 }
+    mixed_hash(seeds.key.hash13(member), class.to_u64() * 4 + salt)
+}
+
+priv fn Seeds.add(mut seeds: Seeds, kind: NodeKind, class: Span, member: Span) {
+    let class_name = class.of(seeds.text)
+    let number = seeds.class_number(class_name)
+    if number == NONE {
+        number = seeds.classes.len().to_u32()
+        seeds.by_class.add(seeds.key.hash13(class_name))
+        seeds.classes.push(class)
+    }
+    let name = member.of(seeds.text)
+    if seeds.has(kind, number, name) { return }
+    seeds.index.add(seeds.hash(kind, number, name))
+    seeds.items.push(Seed { kind, class: number, member })
+}
+
+/// The number of a class for [Seeds.has], or [NONE] if the file does not name it.
+pub fn Seeds.class_number(seeds: Seeds, class: [u8]) -> u32 {
+    seeds.by_class.find(seeds.key.hash13(class)) { i => std.slice.eq(seeds.classes[i].of(seeds.text), class) }
+}
+
+/// Says if the file lists this class, or with a `kind` of member this member of it.
+pub fn Seeds.has(seeds: Seeds, kind: NodeKind, class: u32, member: [u8]) -> bool {
+    if class == NONE { return false }
+    let found = seeds.index.find(seeds.hash(kind, class, member)) { i =>
+        let s = seeds.items[i]
+        s.kind == kind && s.class == class && std.slice.eq(s.member.of(seeds.text), member)
+    }
+    found != NONE
+}

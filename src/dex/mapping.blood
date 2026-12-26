@@ -1,0 +1,247 @@
+namespace biopsy.dex
+
+/// A class in a mapping file.
+@derive(Copy)
+struct MappedClass {
+    clear: Span
+    obfuscated: Span
+}
+
+/// A field or method in a mapping file. Methods are told apart by their types too.
+@derive(Copy)
+struct MappedMember {
+    class: u32
+    is_method: bool
+    obfuscated: Span
+    /// The parameters with brackets and the type of the result. A field has none.
+    parameters: Span
+    return_type: Span
+    clear: Span
+}
+
+/// The names that ProGuard or R8 gave to classes and members, and the ones they had before. If a
+/// name occurs twice, the last one counts. The names it finds are pieces of its `text`.
+pub struct Mapping {
+    text: Vec<u8>
+    key: std.crypto.SipKey
+    classes: Vec<MappedClass>
+    /// Each name of a class and the last class that has it.
+    by_clear: HashIndex
+    last_clear: Vec<u32>
+    by_obfuscated: HashIndex
+    last_obfuscated: Vec<u32>
+    by_member: HashIndex
+    members: Vec<MappedMember>
+}
+
+/// Reads the content of a mapping file. The result is empty if a line has an unknown form.
+/// apkanalyzer goes on without the file then, but stops if a line number is no number.
+pub fn Mapping.read(move text: Vec<u8>, key: std.crypto.SipKey) -> Option<Mapping> fails { biopsy.Failure } {
+    let mapping = Mapping {
+        text
+        key
+        classes: []
+        by_clear: HashIndex.new()
+        last_clear: []
+        by_obfuscated: HashIndex.new()
+        last_obfuscated: []
+        by_member: HashIndex.new()
+        members: []
+    }
+    let lines = Lines {}
+    while lines.next(mapping.text) is .Some(line) {
+        let trimmed = line.trimmed(mapping.text)
+        if trimmed.len == 0 || mapping.text[trimmed.at] == '#' { continue }
+        let is_member = mapping.classes.len() > 0 && line.of(mapping.text).starts_with(b"    ")
+        let known = if is_member { mapping.add_member(trimmed)? } else { mapping.add_class(line) }
+        if !known { return .None }
+    }
+    .Some(mapping)
+}
+
+
+priv fn find_arrow(line: [u8]) -> u64 { std.bytes.find(line, 0, line.len(), b" -> ") }
+
+/// Adds a line such as `com.example.Main -> a.b:`.
+priv fn Mapping.add_class(mut mapping: Mapping, line: Span) -> bool {
+    let arrow = find_arrow(line.of(mapping.text))
+    if arrow + 5 >= line.len.to_u64() { return false }
+    let start = line.at.to_u64()
+    let clear = span_between(start, start + arrow)
+    let obfuscated = span_between(start + arrow + 4, start + line.len.to_u64() - 1)
+    let number = mapping.classes.len().to_u32()
+    mapping.classes.push(MappedClass { clear, obfuscated })
+    let clear_hash = mapping.key.hash13(clear.of(mapping.text))
+    let same_clear = mapping.find_clear(clear.of(mapping.text), clear_hash)
+    if same_clear == NONE {
+        mapping.by_clear.add(clear_hash)
+        mapping.last_clear.push(number)
+    } else {
+        mapping.last_clear[same_clear] = number
+    }
+    let hash = mapping.key.hash13(obfuscated.of(mapping.text))
+    let same = mapping.find_obfuscated(obfuscated.of(mapping.text), hash)
+    if same == NONE {
+        mapping.by_obfuscated.add(hash)
+        mapping.last_obfuscated.push(number)
+    } else {
+        mapping.last_obfuscated[same] = number
+    }
+    true
+}
+
+priv fn Mapping.find_clear(mapping: Mapping, name: [u8], hash: u64) -> u32 {
+    mapping.by_clear.find(hash) { i =>
+        std.slice.eq(mapping.classes[mapping.last_clear[i]].clear.of(mapping.text), name)
+    }
+}
+
+priv fn Mapping.find_obfuscated(mapping: Mapping, name: [u8], hash: u64) -> u32 {
+    mapping.by_obfuscated.find(hash) { i =>
+        std.slice.eq(mapping.classes[mapping.last_obfuscated[i]].obfuscated.of(mapping.text), name)
+    }
+}
+
+/// Adds a line such as `int count -> a` or `1:3:void run(int,int):20:22 -> b`.
+priv fn Mapping.add_member(mut mapping: Mapping, line: Span) -> bool fails { biopsy.Failure } {
+    let text = line.of(mapping.text)
+    let arrow = find_arrow(text)
+    let space = first_of(text, ' ')
+    if arrow == text.len() { return false }
+    if space == arrow { fail bad_mapping("a member has no type") }
+    let start = line.at.to_u64()
+    let clear = text[space + 1..arrow]
+    let obfuscated = span_between(start + arrow + 4, start + text.len())
+    let class = (mapping.classes.len() - 1).to_u32()
+    let open = first_of(clear, '(')
+    let clear_at = start + space + 1
+    if open == clear.len() {
+        mapping.put(MappedMember {
+            class
+            is_method: false
+            obfuscated
+            parameters: span_between(0, 0)
+            return_type: span_between(0, 0)
+            clear: span_between(clear_at, clear_at + clear.len())
+        })
+        return true
+    }
+    let close = first_of(clear, ')')
+    if close == clear.len() { return false }
+    if close < open { fail bad_mapping("a method has no parameters") }
+    let type_at = skip_lines_before(text[..space])?
+    check_lines_after(clear)?
+    mapping.put(MappedMember {
+        class
+        is_method: true
+        obfuscated
+        parameters: span_between(clear_at + open, clear_at + close + 1)
+        return_type: span_between(start + type_at, start + space)
+        clear: span_between(clear_at, clear_at + open)
+    })
+    true
+}
+
+priv fn bad_mapping(what: str) -> biopsy.Failure { biopsy.Failure { message: "the mapping file is damaged: $what" } }
+
+/// Where the type begins behind up to two line numbers, as in `1:3:void`.
+priv fn skip_lines_before(type: [u8]) -> u64 fails { biopsy.Failure } {
+    let colon = first_of(type, ':')
+    if colon == type.len() { return 0 }
+    check_line_number(type[..colon])?
+    let second = first_of(type[colon + 1..], ':')
+    if colon + 1 + second == type.len() { colon + 1 } else { colon + second + 2 }
+}
+
+/// Looks at up to two line numbers behind a method, as in `run(int):20:22`.
+priv fn check_lines_after(method: [u8]) fails { biopsy.Failure } {
+    let rest = method
+    for _ in 0..2 {
+        let .Some(colon) = std.bytes.rfind_byte(rest, ':') else { return }
+        check_line_number(rest[colon + 1..])?
+        rest = rest[..colon]
+    }
+}
+
+priv fn check_line_number(digits: [u8]) fails { biopsy.Failure } {
+    let number: Option<i32> = try std.num.parse_i32(std.text.from_utf8_lossy(digits))
+    if number.is_none() { fail bad_mapping("a line number is no number") }
+}
+
+priv fn Mapping.member_hash(mapping: Mapping, class: u32, is_method: bool, obfuscated: [u8], types: u64) -> u64 {
+    mixed_hash(mapping.key.hash13(obfuscated), mixed_hash(types, class.to_u64() * 2 + (if is_method { 1 } else { 0 })))
+}
+
+/// The hash of the types of a method, for [Mapping.method_name].
+pub fn Mapping.types_hash(mapping: Mapping, parameters: [u8], return_type: [u8]) -> u64 {
+    mixed_hash(mapping.key.hash13(parameters), mapping.key.hash13(return_type))
+}
+
+priv fn Mapping.put(mut mapping: Mapping, member: MappedMember) {
+    let parameters = member.parameters.of(mapping.text)
+    let return_type = member.return_type.of(mapping.text)
+    let types: u64 = if member.is_method { mapping.types_hash(parameters, return_type) } else { 0 }
+    let name = member.obfuscated.of(mapping.text)
+    let hash = mapping.member_hash(member.class, member.is_method, name, types)
+    let same = mapping.find_member(member.class, member.is_method, name, parameters, return_type, hash)
+    if same != NONE {
+        mapping.members[same].clear = member.clear
+    } else if !std.slice.eq(name, member.clear.of(mapping.text)) {
+        mapping.by_member.add(hash)
+        mapping.members.push(member)
+    }
+}
+
+priv fn Mapping.find_member(
+    mapping: Mapping,
+    class: u32,
+    is_method: bool,
+    name: [u8],
+    parameters: [u8],
+    return_type: [u8],
+    hash: u64,
+) -> u32 {
+    mapping.by_member.find(hash) { i =>
+        let m = mapping.members[i]
+        m.class == class && m.is_method == is_method && std.slice.eq(m.obfuscated.of(mapping.text), name)
+            && std.slice.eq(m.parameters.of(mapping.text), parameters)
+            && std.slice.eq(m.return_type.of(mapping.text), return_type)
+    }
+}
+
+/// The name that a class had before, if the file says so.
+pub fn Mapping.class_name(mapping: Mapping, obfuscated: [u8]) -> Option<Span> {
+    let found = mapping.find_obfuscated(obfuscated, mapping.key.hash13(obfuscated))
+    if found == NONE { return .None }
+    .Some(mapping.classes[mapping.last_obfuscated[found]].clear)
+}
+
+/// The number of the class that had this name before, or [NONE].
+pub fn Mapping.class_number(mapping: Mapping, clear: [u8]) -> u32 {
+    let found = mapping.find_clear(clear, mapping.key.hash13(clear))
+    if found == NONE { NONE } else { mapping.last_clear[found] }
+}
+
+/// The name that a field had before, if the file says so.
+pub fn Mapping.field_name(mapping: Mapping, class: u32, obfuscated: [u8]) -> Option<Span> {
+    let hash = mapping.member_hash(class, false, obfuscated, 0)
+    let found = mapping.find_member(class, false, obfuscated, [], [], hash)
+    if found == NONE { return .None }
+    .Some(mapping.members[found].clear)
+}
+
+/// The name that a method had before, if the file says so. The types carry their names from before.
+/// `types` comes from [Mapping.types_hash].
+pub fn Mapping.method_name(
+    mapping: Mapping,
+    class: u32,
+    obfuscated: [u8],
+    parameters: [u8],
+    return_type: [u8],
+    types: u64,
+) -> Option<Span> {
+    let hash = mapping.member_hash(class, true, obfuscated, types)
+    let found = mapping.find_member(class, true, obfuscated, parameters, return_type, hash)
+    if found == NONE { return .None }
+    .Some(mapping.members[found].clear)
+}

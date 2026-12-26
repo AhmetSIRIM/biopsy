@@ -26,7 +26,7 @@ priv struct SampleMethod {
     code: Vec<u8> = []
 }
 
-priv struct SampleDex {
+struct SampleDex {
     classes: Vec<SampleClass> = []
     fields: Vec<SampleField> = []
     methods: Vec<SampleMethod> = []
@@ -45,7 +45,7 @@ priv fn put_u32(mut out: Vec<u8>, at: u64, value: u64) {
 }
 
 /// Writes a dex file. All numbers in it are below 128.
-priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> { dex.write_behind([]) }
+fn SampleDex.write(dex: SampleDex) -> Vec<u8> { dex.write_behind([]) }
 
 /// Writes a dex file behind others that share their bytes with it.
 priv fn SampleDex.write_behind(dex: SampleDex, before: [u8]) -> Vec<u8> {
@@ -185,7 +185,7 @@ priv fn code(caught: bool) -> Vec<u8> {
     out
 }
 
-priv fn first_dex() -> Vec<u8> {
+fn first_dex() -> Vec<u8> {
     SampleDex {
         classes: [
             SampleClass {
@@ -231,7 +231,7 @@ priv fn names_of(found: DexFiles) -> Vec<str> fails { biopsy.Failure } {
     names
 }
 
-priv fn apk() -> Vec<u8> {
+fn apk() -> Vec<u8> {
     biopsy.archive.zip([
         biopsy.archive.Sample { name: "classes2.dex", content: second_dex(), deflated: true }
         biopsy.archive.Sample { name: "readme.txt", content: b"dex" }
@@ -240,19 +240,26 @@ priv fn apk() -> Vec<u8> {
     ])
 }
 
-priv fn rows(
+fn no_proguard() -> Proguard {
+    let key = std.crypto.SipKey.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    Proguard { key, mapping: .None, seeds: .None, removed: .None }
+}
+
+/// The tree as text, with the same letters as `dex packages`.
+fn rows(
     data: [u8],
     names: [str],
-    defined_only: bool,
-) -> str needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    filter: PackageFilter,
+    move proguard: Proguard,
+) -> str needs { std.tasks.Tasks } fails { biopsy.Failure } {
     let found = find_dex_files(data, "sample.dex")?
     found.select(names)?
-    let tree = PackageTree.read(data, found)?
-    let walk = tree.walk(defined_only)
+    let tree = PackageTree.read(data, found, move proguard, filter)?
+    let walk = tree.walk(filter)
     let out = std.bytes.Bytes.new()
     while walk.next(tree) is .Some(node) {
         out.push_str(match node.kind { .Package => "P", .Class => "C", .Method => "M", .Field => "F" })
-        out.push_str(if node.defined { "d" } else { "r" })
+        out.push_str(if node.removed { "x" } else if node.seed { "k" } else if node.defined { "d" } else { "r" })
         out.push_str(" ${node.defined_methods} ${node.methods} ${node.size} ")
         walk.push_full_name(tree, mut out)
         out.push_byte('\n')
@@ -261,8 +268,8 @@ priv fn rows(
 }
 
 test "a dex file is shown as a tree with the sizes of all parts" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert rows(first_dex(), [], false)? == """
+    provide { std.tasks.PoolTasks } {
+        assert rows(first_dex(), [], PackageFilter {}, no_proguard())? == """
             Pd 2 5 255 <TOTAL>
             Pd 2 2 223 app
             Cd 2 2 187 app.Main
@@ -285,8 +292,8 @@ test "a dex file is shown as a tree with the sizes of all parts" {
 }
 
 test "classes from several dex files are joined" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert rows(apk(), ["classes.dex", "classes2.dex"], false)? == """
+    provide { std.tasks.PoolTasks } {
+        assert rows(apk(), ["classes.dex", "classes2.dex"], PackageFilter {}, no_proguard())? == """
             Pd 3 5 344 <TOTAL>
             Pd 2 2 223 app
             Cd 2 2 187 app.Main
@@ -309,8 +316,8 @@ test "classes from several dex files are joined" {
 }
 
 test "only definitions are shown on request" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert rows(apk(), ["classes.dex"], true)? == """
+    provide { std.tasks.PoolTasks } {
+        assert rows(apk(), ["classes.dex"], PackageFilter { defined_only: true }, no_proguard())? == """
             Pd 2 5 255 <TOTAL>
             Pd 2 2 223 app
             Cd 2 2 187 app.Main
@@ -326,10 +333,10 @@ test "only definitions are shown on request" {
 }
 
 test "a dex file may be empty" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks } {
         let data = SampleDex {}.write()
-        let tree = PackageTree.read(data, find_dex_files(data, "sample.dex")?)?
-        let walk = tree.walk(false)
+        let tree = PackageTree.read(data, find_dex_files(data, "sample.dex")?, no_proguard(), PackageFilter {})?
+        let walk = tree.walk(PackageFilter {})
         // apkanalyzer calls a tree without content removed.
         assert walk.next(tree) is .Some(root) && root.removed && root.size == 0
         assert walk.next(tree) is .None
@@ -362,13 +369,13 @@ test "dex files that share an entry are numbered" {
                 biopsy.archive.Sample { name: "classes.dex", content: both.clone(), deflated }
             ])
             assert names_of(find_dex_files(data, "sample.apk")?)? == ["classes.dex", "classes.dex/2"]
-            assert rows(data, ["classes.dex/2"], false)? == """
+            assert rows(data, ["classes.dex/2"], PackageFilter {}, no_proguard())? == """
                 Pr 0 1 8 <TOTAL>
                 Cr 0 1 8 B
                 Mr 0 1 8 B void b()
 
                 """
-            assert rows(data, [], false)?.contains("A void a()")
+            assert rows(data, [], PackageFilter {}, no_proguard())?.contains("A void a()")
         }
     }
 }
@@ -386,8 +393,8 @@ priv fn with_method(class: str, name: str) -> Vec<u8> {
     SampleDex { methods: [SampleMethod { class: class.clone(), name: name.clone() }] }.write()
 }
 
-priv fn is_refused(data: [u8]) -> bool needs { std.sys.Random, std.tasks.Tasks } {
-    let listed: Option<str> = try rows(data, [], false)
+priv fn is_refused(data: [u8]) -> bool needs { std.tasks.Tasks } {
+    let listed: Option<str> = try rows(data, [], PackageFilter {}, no_proguard())
     listed.is_none()
 }
 
@@ -443,20 +450,19 @@ test "parts that are shared too often are refused" {
         // One of very many small dex files in the same bytes needs the reserve.
         put_u32(mut data, 32, 120)
         let file = File.open(data, 0)?
-        let key = std.crypto.SipKey.random()?
         let reserve = RESERVE
-        assert (try file.list(1000000, mut reserve, key)).is_ok()
+        assert (try file.list(1000000, mut reserve, no_proguard())).is_ok()
         reserve.effort = 1000
-        let error = (try file.list(1000000, mut reserve, key)).err()
+        let error = (try file.list(1000000, mut reserve, no_proguard())).err()
         assert error is .Some(e) && e.message.contains("too much work")
     }
 }
 
 /// What reading the dex files of an APK into a tree costs.
-priv fn tree_effort(data: [u8]) -> u64 needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+priv fn tree_effort(data: [u8]) -> u64 needs { std.tasks.Tasks } fails { biopsy.Failure } {
     let found = find_dex_files(data, "sample.apk")?
     let before = found.effort.left
-    before - PackageTree.read(data, found)?.effort.left
+    before - PackageTree.read(data, found, no_proguard(), PackageFilter {})?.effort.left
 }
 
 priv fn copies_of(dex: [u8], count: u64) -> Vec<u8> {
@@ -470,7 +476,7 @@ test "classes and files that repeat others cost little" {
         let name = "L${"a/".repeat(500)}b;"
         let one = SampleDex { classes: [SampleClass { name: name.clone() }] }
         let many = SampleDex { classes: [SampleClass { name: name.clone() } for _ in 0..100] }
-        assert tree_effort(many.write())? == tree_effort(one.write())?
+        assert tree_effort(many.write())? == tree_effort(one.write())? + 99 * CLASS_EFFORT
 
         // The first file adds the nodes and sorts them. The others only find them.
         let first = tree_effort(copies_of(first_dex(), 1))?
@@ -487,7 +493,7 @@ test "the work for all dex files together is limited" {
         for left in [needed, needed - 1] {
             let found = find_dex_files(data, "sample.apk")?
             found.effort.left = left
-            let tree: Option<PackageTree> = try PackageTree.read(data, found)
+            let tree: Option<PackageTree> = try PackageTree.read(data, found, no_proguard(), PackageFilter {})
             assert tree.is_some() == (left == needed)
         }
         // Each of the names counts, also when only the names are shown.
@@ -541,11 +547,10 @@ test "a damaged file is reported before the others cost work" {
         assert found.files.len() == 2
         found.effort.left = 0
         let message: str = try {
-            let _ = PackageTree.read(data, found)?
+            let _ = PackageTree.read(data, found, no_proguard(), PackageFilter {})?
             "nothing"
         } catch {
             biopsy.Failure { message } => message
-            std.sys.IoError { .. } => "random numbers"
         }
         assert message.contains("liar.dex")
     }
@@ -580,22 +585,21 @@ test "all dex files share one reserve" {
     provide { std.sys.Host } {
         let data = with_long_signatures()?
         let file = File.open(data, 0)?
-        let key = std.crypto.SipKey.random()?
         let reserve = RESERVE
-        let text = file.list(1000, mut reserve, key)?.text.len()
+        let text = file.list(1000, mut reserve, no_proguard())?.text.len()
         let needed = RESERVE.text - reserve.text
         assert needed == text - file.own_share(1000)
         // Enough for two of them, but not for three.
         reserve.text = needed * 3 - 1
-        for _ in 0..2 { assert (try file.list(1000, mut reserve, key)).is_ok() }
-        let error = (try file.list(1000, mut reserve, key)).err()
+        for _ in 0..2 { assert (try file.list(1000, mut reserve, no_proguard())).is_ok() }
+        let error = (try file.list(1000, mut reserve, no_proguard())).err()
         // Nothing is wrong with the file itself.
         assert error is .Some(e) && e.message.starts_with("the names of all")
     }
 }
 
 test "damaged dex files are refused or read, but never crash" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks } {
         let whole = first_dex()
         let state = seed * 7919 + 1
         let read: u64 = 0
@@ -610,7 +614,7 @@ test "damaged dex files are refused or read, but never crash" (seed: u64) {
                 data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { ((state >> 16) & 255).to_u8() }
             }
             if round % 5 == 0 { data.truncate(44 + (state >> 8) % (data.len() - 44)) }
-            let listed: Option<str> = try rows(data, [], false)
+            let listed: Option<str> = try rows(data, [], PackageFilter {}, no_proguard())
             if listed.is_some() { read += 1 } else { refused += 1 }
         }
         assert read > 0 && refused > 0

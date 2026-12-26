@@ -1,0 +1,10 @@
+example.Gone
+example.gone.Everything
+example.Text:
+    1:2:public static int unused(int,example.Thing)
+    private static final int old
+example.Thing:
+    int number()
+java.util.Iterator:
+    public void remove()
+    public void remove()

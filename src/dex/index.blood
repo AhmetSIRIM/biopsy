@@ -1,0 +1,57 @@
+namespace biopsy.dex
+
+/// Ends a list of numbers in which each entry points to the next, or stands for no number.
+const NONE: u32 = 4294967295
+
+/// Finds items by the hash of their name. The items lie in a list elsewhere; the index only knows
+/// their numbers, which count from 0 in the order in which they were added.
+pub struct HashIndex {
+    slots: Vec<u32>
+    used: u64 = 0
+    hashes: Vec<u32>
+}
+
+pub fn HashIndex.new() -> HashIndex { HashIndex { slots: Vec.filled(1024, NONE), hashes: [] } }
+
+/// Mixes the hash of a name with that of something else that belongs to it.
+@overflow(wrap)
+pub fn mixed_hash(hash: u64, other: u64) -> u64 {
+    let mixed = (hash ^ other) * 0x9E3779B97F4A7C15
+    mixed ^ (mixed >> 32)
+}
+
+/// The number of the first item with this hash for which `is_wanted` holds, or [NONE].
+@inline
+pub fn HashIndex.find(index: HashIndex, hash: u64, is_wanted: |u32| -> bool) -> u32 {
+    let short = (hash & 0xFFFFFFFF).to_u32()
+    let mask = index.slots.len() - 1
+    let slot = short.to_u64() & mask
+    while index.slots[slot] != NONE {
+        let item = index.slots[slot]
+        if index.hashes[item] == short && is_wanted(item) { return item }
+        slot = (slot + 1) & mask
+    }
+    NONE
+}
+
+/// Adds the next item, which has a name of its own.
+pub fn HashIndex.add(mut index: HashIndex, hash: u64) {
+    if index.used == index.slots.len() / 2 {
+        let old = std.mem.replace(mut index.slots, Vec.filled(index.slots.len() * 4, NONE))
+        for item in old { if item != NONE { index.place(item) } }
+    }
+    index.skip(hash)
+    index.place((index.hashes.len() - 1).to_u32())
+    index.used += 1
+}
+
+/// Counts the next item without making it known. This is for one whose name is there already: many
+/// equal names would otherwise be passed one by one.
+pub fn HashIndex.skip(mut index: HashIndex, hash: u64) { index.hashes.push((hash & 0xFFFFFFFF).to_u32()) }
+
+priv fn HashIndex.place(mut index: HashIndex, item: u32) {
+    let mask = index.slots.len() - 1
+    let slot = index.hashes[item].to_u64() & mask
+    while index.slots[slot] != NONE { slot = (slot + 1) & mask }
+    index.slots[slot] = item
+}

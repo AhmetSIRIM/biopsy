@@ -1,0 +1,186 @@
+namespace biopsy.dex
+
+const MODIFIERS: [[u8]; 11] = [
+    b"abstract"
+    b"final"
+    b"native"
+    b"private"
+    b"protected"
+    b"public"
+    b"strictfp"
+    b"static"
+    b"synchronized"
+    b"transient"
+    b"volatile"
+]
+
+/// Classes in the order in which a file names them, each one once.
+struct ClassNames {
+    index: HashIndex
+    names: Vec<Span>
+}
+
+priv fn ClassNames.new() -> ClassNames { ClassNames { index: HashIndex.new(), names: [] } }
+
+/// Finds or adds the class called `name`.
+priv fn ClassNames.number(mut classes: ClassNames, text: [u8], name: Span, key: std.crypto.SipKey) -> u32 {
+    let wanted = name.of(text)
+    let hash = key.hash13(wanted)
+    let found = classes.index.find(hash) { i => std.slice.eq(classes.names[i].of(text), wanted) }
+    if found != NONE { return found }
+    classes.index.add(hash)
+    classes.names.push(name)
+    (classes.names.len() - 1).to_u32()
+}
+
+/// The place of each class when Java lists them from a hash map.
+priv fn ClassNames.places(classes: ClassNames, text: [u8]) -> Vec<u32> {
+    let map = biopsy.java.HashMapOrder.new()
+    for name in classes.names {
+        map.add(biopsy.java.string_hash(name.of(text))) { a, b =>
+            biopsy.java.compare(classes.names[a].of(text), classes.names[b].of(text)) is .Less
+        }
+    }
+    map.keys()
+}
+
+/// A removed member, with the number of its class in [ClassNames].
+@derive(Copy)
+struct RemovedMember {
+    class: u32
+    member: ListedMember
+}
+
+/// Reads a usages file: the classes and members that ProGuard or R8 removed. The result is empty if
+/// a line has an unknown form. apkanalyzer goes on without the file then, but stops if a line holds
+/// only spaces or a member has no name.
+pub fn read_usages(file: [u8], key: std.crypto.SipKey) -> Option<Listing> fails { biopsy.Failure } {
+    let listing = Listing { text: std.bytes.Bytes.with_capacity(file.len()), type_count: 0, classes: [], members: [] }
+    let classes = ClassNames.new()
+    let method_classes = ClassNames.new()
+    let field_classes = ClassNames.new()
+    let methods: Vec<RemovedMember> = []
+    let fields: Vec<RemovedMember> = []
+    let class: Option<Span> = .None
+    let lines = Lines {}
+    while lines.next(file) is .Some(line) {
+        let trimmed = line.trimmed(file)
+        if line.len == 0 { continue }
+        if trimmed.len == 0 { fail bad_usages("a line holds only spaces") }
+        let content = line.of(file)
+        if file[trimmed.at] == '#' { continue }
+        if !is_java_space(content[0]) {
+            let is_heading = content[content.len() - 1] == ':'
+            let start = listing.text.len()
+            listing.text.push_bytes(if is_heading { content[..content.len() - 1] } else { content })
+            let name = span_between(start, listing.text.len())
+            if is_heading {
+                class = .Some(name)
+            } else {
+                class = .None
+                let _ = classes.number(listing.text, name, key)
+            }
+            continue
+        }
+        let .Some(owner) = class else { return .None }
+        let member = trimmed.of(file)
+        let colon = std.bytes.rfind_byte(member, ':')
+        if colon is .Some(at) { member = member[at + 1..] }
+        let start = listing.text.len()
+        let is_method = first_of(member, '(') < member.len()
+        if is_method {
+            push_without_modifiers(mut listing.text, member)
+        } else {
+            let .Some(name) = field_in(member)? else { return .None }
+            listing.text.push_bytes(name)
+        }
+        let untrimmed = span_between(start, listing.text.len())
+        let name = if is_method { untrimmed.trimmed(listing.text) } else { untrimmed }
+        let hash = key.hash13(name.of(listing.text))
+        let listed = ListedMember { name, hash, size: 0, is_method, presence: .Removed }
+        if is_method {
+            methods.push(RemovedMember { class: method_classes.number(listing.text, owner, key), member: listed })
+        } else {
+            fields.push(RemovedMember { class: field_classes.number(listing.text, owner, key), member: listed })
+        }
+    }
+    for place in classes.places(listing.text) {
+        listing.classes.push(ListedClass {
+            name: classes.names[place]
+            type: listing.classes.len().to_u32()
+            presence: .Removed
+            size: 0
+            first_member: 0
+            end_member: 0
+        })
+    }
+    listing.add_removed(method_classes, methods)
+    listing.add_removed(field_classes, fields)
+    listing.type_count = listing.classes.len()
+    .Some(listing)
+}
+
+priv fn bad_usages(what: str) -> biopsy.Failure { biopsy.Failure { message: "the usages file is damaged: $what" } }
+
+/// Spaces, tabs and the like, without those beyond ASCII.
+priv fn is_java_space(byte: u8) -> bool { byte == ' ' || (byte >= 9 && byte <= 13) || (byte >= 28 && byte <= 31) }
+
+/// The type and name of a field without its modifiers. Without modifiers apkanalyzer cuts off the
+/// first letter.
+priv fn field_in(member: [u8]) -> Option<[u8]> fails { biopsy.Failure } {
+    if member.len() == 0 { fail bad_usages("a member has no name") }
+    let start: u64 = 0
+    let width = character_width(member[0])
+    if std.bytes.rfind_byte(member, ' ') is .Some(last) {
+        if std.bytes.rfind_byte(member[..last], ' ') is .Some(space) {
+            start = space
+            width = 1
+        }
+    }
+    if start + width >= member.len() { return .None }
+    .Some(member[start + width..])
+}
+
+/// How many bytes a character has in UTF-8, by its first byte.
+priv fn character_width(first: u8) -> u64 { if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 } }
+
+priv fn push_without_modifiers(mut text: std.bytes.Bytes, method: [u8]) {
+    let is_first = true
+    let at: u64 = 0
+    while at <= method.len() {
+        let end = std.bytes.find_byte(method, at, method.len(), ' ')
+        let word = method[at..end]
+        if !MODIFIERS.any({ m => std.slice.eq(word, m) }) {
+            if !is_first { text.push_byte(' ') }
+            text.push_bytes(word)
+            is_first = false
+        }
+        at = end + 1
+    }
+}
+
+/// Lists the members class by class, in the order of a Java hash map.
+priv fn Listing.add_removed(mut listing: Listing, classes: ClassNames, members: Vec<RemovedMember>) {
+    let first: Vec<u64> = Vec.filled(classes.names.len() + 1, 0)
+    for m in members { first[m.class + 1] += 1 }
+    for i in 1..first.len() { first[i] += first[i - 1] }
+    let next = first.clone()
+    let sorted: Vec<u64> = Vec.filled(members.len(), 0)
+    for i in 0..members.len() {
+        let class = members[i].class
+        sorted[next[class]] = i
+        next[class] += 1
+    }
+    for place in classes.places(listing.text) {
+        let first_member = listing.members.len()
+        for at in first[place]..first[place + 1] { listing.members.push(members[sorted[at]].member) }
+        listing.classes.push(ListedClass {
+            name: classes.names[place]
+            type: listing.classes.len().to_u32()
+            presence: .Used
+            size: 0
+            first_member
+            end_member: listing.members.len()
+        })
+    }
+}

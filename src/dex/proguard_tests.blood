@@ -1,0 +1,227 @@
+namespace biopsy.dex
+
+const MAPPING: [u8] = b"# compiler: R8
+com.example.Start -> app.Main:
+# {\"id\":\"sourceFile\"}
+    int counter -> count
+    java.lang.String[][] titles -> names
+    com.example.Start me -> self
+    1:4:void <init>():10:13 -> <init>
+    1:1:long other.Inlined.gone(int,byte[]):7:7 -> run
+      # {\"id\":\"com.android.tools.r8.residualsignature\"}
+    2:9:long start(int,byte[]):30 -> run
+    long wrong(int) -> run
+com.example.Start$Empty -> app.Empty:
+library.Thing -> lib.Other:
+    boolean isSet -> flag
+    void invoke(com.example.Start) -> call
+"
+
+const SEEDS: [u8] = b"com.example.Start$Empty
+com.example.Start: Start()
+com.example.Start: int counter
+library.Thing: void invoke(com.example.Start)
+no.Such: void invoke()
+"
+
+const USAGES: [u8] = b"com.example.Gone
+Single
+com.example.Start:
+    1:2:public static final void unused(int)
+    private java.lang.String old
+    int x
+    3:4:long start(int,byte[])
+library.Thing:
+    void invoke(com.example.Start)
+com.example.Start$Empty
+other.Holder:
+    protected abstract java.util.List list()
+"
+
+priv fn proguard(mapping: [u8], seeds: [u8], usages: [u8]) -> Proguard fails { biopsy.Failure } {
+    let all = no_proguard()
+    all.mapping = Mapping.read(mapping.to_vec(), all.key)?
+    all.seeds = .Some(Seeds.read(seeds.to_vec(), all.key))
+    all.removed = read_usages(usages, all.key)?
+    all
+}
+
+test "names, seeds and removed parts come from the files of ProGuard" {
+    provide { std.tasks.PoolTasks } {
+        let filter = PackageFilter { with_removed: true }
+        let shown = rows(apk(), ["classes.dex", "classes2.dex"], filter, proguard(MAPPING, SEEDS, USAGES)?)?
+        assert shown == """
+            Pk 3 5 344 <TOTAL>
+            Pk 2 2 223 com
+            Pk 2 2 223 com.example
+            Ck 2 2 187 com.example.Start
+            Mk 1 1 33 com.example.Start <init>()
+            Md 1 1 46 com.example.Start long start(int,byte[])
+            Fk 0 0 13 com.example.Start int counter
+            Fd 0 0 22 com.example.Start java.lang.String[][] titles
+            Fd 0 0 10 com.example.Start com.example.Start me
+            Mx 0 0 0 com.example.Start void unused(int)
+            Mx 0 0 0 com.example.Start long start(int,byte[])
+            Fx 0 0 0 com.example.Start java.lang.String old
+            Fx 0 0 0 com.example.Start nt x
+            Mx 0 0 0 com.example.Start void unused(int)
+            Mx 0 0 0 com.example.Start long start(int,byte[])
+            Fx 0 0 0 com.example.Start java.lang.String old
+            Fx 0 0 0 com.example.Start nt x
+            Cx 0 0 36 com.example.Start$$Empty
+            Cx 0 0 0 com.example.Gone
+            Pk 1 2 113 library
+            Ck 1 2 113 library.Thing
+            Mk 1 1 41 library.Thing void invoke(com.example.Start)
+            Mr 0 1 8 library.Thing <init>()
+            Fr 0 0 8 library.Thing boolean isSet
+            Mx 0 0 0 library.Thing void invoke(com.example.Start)
+            Mx 0 0 0 library.Thing void invoke(com.example.Start)
+            Cr 0 1 8 Top
+            Mr 0 1 8 Top void x()
+            Cx 0 0 0 Single
+            Pr 0 0 0 other
+            Cr 0 0 0 other.Holder
+            Mx 0 0 0 other.Holder java.util.List list()
+            Mx 0 0 0 other.Holder java.util.List list()
+
+            """
+    }
+}
+
+test "removed parts are hidden without a request" {
+    provide { std.tasks.PoolTasks } {
+        let shown = rows(apk(), ["classes.dex", "classes2.dex"], PackageFilter {}, proguard(MAPPING, SEEDS, USAGES)?)?
+        assert shown == """
+            Pk 3 5 344 <TOTAL>
+            Pk 2 2 223 com
+            Pk 2 2 223 com.example
+            Ck 2 2 187 com.example.Start
+            Mk 1 1 33 com.example.Start <init>()
+            Md 1 1 46 com.example.Start long start(int,byte[])
+            Fk 0 0 13 com.example.Start int counter
+            Fd 0 0 22 com.example.Start java.lang.String[][] titles
+            Fd 0 0 10 com.example.Start com.example.Start me
+            Pk 1 2 113 library
+            Ck 1 2 113 library.Thing
+            Mk 1 1 41 library.Thing void invoke(com.example.Start)
+            Mr 0 1 8 library.Thing <init>()
+            Fr 0 0 8 library.Thing boolean isSet
+            Cr 0 1 8 Top
+            Mr 0 1 8 Top void x()
+            Pr 0 0 0 other
+            Cr 0 0 0 other.Holder
+
+            """
+    }
+}
+
+test "files with unknown lines are left out" {
+    let key = no_proguard().key
+    assert Mapping.read(b"a.B -> a:\n    int x\n".to_vec(), key)?.is_none()
+    assert Mapping.read(b"no arrow\n".to_vec(), key)?.is_none()
+    assert Mapping.read(b"a.B -> a:\r\n\r\n# c\r    int x -> y".to_vec(), key)?.is_some()
+    assert (try Mapping.read(b"a.B -> a:\n    x:1:void y() -> z\n".to_vec(), key)).is_err()
+    assert (try Mapping.read(b"a.B -> a:\n    int -> z\n".to_vec(), key)).is_err()
+    assert read_usages(b"    int x\n", key)?.is_none()
+    assert read_usages(b"a.B:\n    x\n", key)?.is_none()
+    assert (try read_usages(b"a.B:\n   \n", key)).is_err()
+}
+
+test "equal lines cost no more than others" {
+    let line = "com.example.Start: int counter\n"
+    let seeds = Seeds.read(std.bytes.of_str(line.repeat(100000)), no_proguard().key)
+    assert seeds.items.len() == 1 && seeds.has(.Field, seeds.class_number("com.example.Start"), "counter")
+    provide { std.tasks.PoolTasks } {
+        let all = no_proguard()
+        all.removed = read_usages(std.bytes.of_str("a.B:\n${"    int x\n".repeat(100000)}"), all.key)?
+        let tree = PackageTree.read(apk(), find_dex_files(apk(), "")?, move all, PackageFilter { with_removed: true })?
+        // Each line is shown, but the index knows only the first.
+        assert tree.nodes.len() > 100000 && tree.index.used < 100
+    }
+}
+
+test "removed members in many dex files count against the limit" {
+    provide { std.tasks.PoolTasks } {
+        let all = no_proguard()
+        all.removed = read_usages(std.bytes.of_str("a.B:\n${"    int x\n".repeat(1000)}"), all.key)?
+        let data = biopsy.archive.zip([
+            biopsy.archive.Sample { name: "classes$i.dex", content: SampleDex {}.write() } for i in 0..100
+        ])
+        let found = find_dex_files(data, "")?
+        let tree = PackageTree.read(data, found, all.clone(), PackageFilter { with_removed: true })?
+        assert tree.nodes.len() > 100000
+        // Far more would be allowed if each tiny file was a reason for it.
+        assert found.proguard_effort(all) < 1000000
+        found.effort.left = 1000000
+        let refused = (try PackageTree.read(data, found, move all, PackageFilter { with_removed: true })).err()
+        assert refused is .Some(e) && e.message.contains("too much work")
+    }
+}
+
+test "a member is a seed only with its class" {
+    let seeds = Seeds.read(SEEDS.to_vec(), no_proguard().key)
+    let start = seeds.class_number("com.example.Start")
+    assert seeds.has(.Method, start, "Start()") && !seeds.has(.Field, start, "Start()")
+    assert !seeds.has(.Method, seeds.class_number("no.Such"), "Start()")
+    assert seeds.class_number("no.Other") == NONE && !seeds.has(.Method, NONE, "Start()")
+}
+
+test "a field without modifiers loses its first letter" {
+    assert field_in(b"int x")? == .Some(b"nt x")
+    assert field_in("\u{f1}.B x")? == .Some(b".B x")
+    assert field_in(b"static int x")? == .Some(b"int x")
+    assert field_in("\u{f1}")?.is_none()
+}
+
+test "only regular files are read" {
+    provide { std.sys.Host } {
+        let temporary = std.test.TempDir.new()?
+        defer temporary.close_quiet()
+        let folder = temporary.path()
+        std.sys.Fs.write_atomic("$folder/mapping.txt", MAPPING)?
+        assert find_proguard_files("$folder/mapping.txt/")?.read()?.mapping.is_some()
+        assert ProguardFiles { mapping: .Some("$folder/mapping.txt/") }.read()?.mapping.is_some()
+        assert ProguardFiles { mapping: .Some(folder.clone()) }.read()?.mapping.is_none()
+        let endless: Option<Proguard> = try ProguardFiles { mapping: .Some("/dev/zero") }.read()
+        assert endless.is_none()
+        assert find_proguard_files("$folder/missing/mapping.txt")?.read()?.mapping.is_none()
+    }
+}
+
+test "the files are found by their names" {
+    provide { std.sys.Host } {
+        let temporary = std.test.TempDir.new()?
+        defer temporary.close_quiet()
+        let folder = temporary.path()
+        std.sys.Fs.write_atomic("$folder/app-usage.txt", USAGES)?
+        std.sys.Fs.write_atomic("$folder/notes.txt", USAGES)?
+        std.sys.Fs.write_atomic("$folder/mapping.txt", MAPPING)?
+        let files = find_proguard_files(folder)?
+        assert files.mapping == .Some("$folder/mapping.txt")
+        // apkanalyzer mixes up these two if the names are not exact.
+        assert files.seeds == .Some("$folder/app-usage.txt")
+        assert files.usages.is_none()
+        assert find_proguard_files("$folder/app-usage.txt")?.seeds == .Some("$folder/app-usage.txt")
+    }
+}
+
+test "damaged files of ProGuard are refused or read, but never crash" (seed: u64) {
+    let state = seed * 7919 + 1
+    let read: u64 = 0
+    let refused: u64 = 0
+    for _ in 0..1000 {
+        let texts = [MAPPING.to_vec(), SEEDS.to_vec(), USAGES.to_vec()]
+        for text in mut texts {
+            for _ in 0..3 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = (state >> 8) % text.len()
+                state = (state * 1103515245 + 12345) & 2147483647
+                text[at] = b" \n\r\t:(),->#[]\0"[(state >> 16) % 14]
+            }
+        }
+        let loaded: Option<Proguard> = try proguard(texts[0], texts[1], texts[2])
+        if loaded.is_some() { read += 1 } else { refused += 1 }
+    }
+    assert read > 0 && refused > 0
+}

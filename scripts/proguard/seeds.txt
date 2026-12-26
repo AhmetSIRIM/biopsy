@@ -1,0 +1,7 @@
+example.Text
+example.Text: int size()
+example.Thing: Thing()
+example.Thing: boolean same(example.Thing)
+example.Thing: boolean same(example.Thing)
+java.util.HashMap
+java.util.Iterator: boolean hasNext()
