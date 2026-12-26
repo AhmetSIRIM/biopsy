@@ -1,0 +1,292 @@
+namespace biopsy.resources
+
+const PACKAGE: u16 = 0x0200
+const TYPE: u16 = 0x0201
+const TYPE_SPEC: u16 = 0x0202
+
+const PACKAGE_NAME_UNITS: u64 = 128
+
+/// A package is numbered with one byte.
+const MOST_PACKAGES: u64 = 256
+
+/// The bits of a type that say how it stores where its entries are.
+const SPARSE: u8 = 1
+const SHORT_OFFSETS: u8 = 2
+
+/// The bits of an entry that say what follows its head.
+const COMPLEX: u16 = 1
+const COMPACT: u16 = 8
+
+const NO_ENTRY: u32 = 0xffffffff
+
+/// A `resources.arsc` file.
+pub struct Table {
+    data: [u8]
+    strings: StringPool
+    packages: Vec<Package>
+}
+
+pub struct Package {
+    name: str
+    types: StringPool
+    keys: StringPool
+    content: Chunk
+}
+
+/// The values that one type of resource has in one configuration.
+@derive(Copy)
+struct TypeTable {
+    flags: u8
+    entry_count: u64
+    entries_at: u64
+    configuration: Configuration
+    offsets_at: u64
+}
+
+@derive(Copy)
+struct Entry {
+    key: u32
+    kind: EntryKind
+}
+
+@derive(Copy)
+enum EntryKind {
+    Single(Value)
+    Group { at: u64, count: u32 }
+}
+
+/// Reads the head of a table and finds its packages, in the order in which apkanalyzer lists them.
+pub fn Table.read(data: [u8]) -> Table fails { biopsy.Failure } {
+    let whole = read_chunk(data, 0)?
+    if whole.kind != TABLE { fail damaged("they are not a resource table") }
+    let strings: Option<StringPool> = .None
+    let found: Vec<Package> = []
+    let at = whole.at + whole.header
+    while at < whole.end() {
+        let child = read_chunk(data, at)?
+        if child.kind == STRING_POOL { strings = .Some(read_pool(data, child)?) }
+        if child.kind == PACKAGE {
+            if found.len() == MOST_PACKAGES { fail damaged("the table has too many packages") }
+            found.push(read_package(data, child)?)
+        }
+        at = child.end()
+    }
+    let .Some(pool) = strings else { fail damaged("the table has no strings") }
+    Table { data, strings: pool, packages: in_java_order(found) }
+}
+
+/// Packages with one name stay together, at the place of the first.
+priv fn in_java_order(found: Vec<Package>) -> Vec<Package> {
+    let names: Vec<str> = []
+    for p in found { if !names.any({ n => n == p.name }) { names.push(p.name.clone()) } }
+    let sorted: Vec<Package> = []
+    for i in biopsy.java.hash_order(names) {
+        for p in found { if p.name == names[i] { sorted.push(p.clone()) } }
+    }
+    sorted
+}
+
+priv fn read_package(data: [u8], chunk: Chunk) -> Package fails { biopsy.Failure } {
+    let types_at = chunk.at + u32_at(data, chunk.at + 268)?.to_u64()
+    let keys_at = chunk.at + u32_at(data, chunk.at + 276)?.to_u64()
+    Package {
+        name: read_package_name(data, chunk.at + 12)?
+        types: read_package_pool(data, types_at)?
+        keys: read_package_pool(data, keys_at)?
+        content: chunk
+    }
+}
+
+priv fn read_package_pool(data: [u8], at: u64) -> StringPool fails { biopsy.Failure } {
+    let chunk = read_chunk(data, at)?
+    if chunk.kind != STRING_POOL { fail damaged("a package has no names") }
+    read_pool(data, chunk)?
+}
+
+/// A name that fills all its space has no end mark. apkanalyzer takes it for empty.
+priv fn read_package_name(data: [u8], at: u64) -> str fails { biopsy.Failure } {
+    let units: u64 = 0
+    while units < PACKAGE_NAME_UNITS && u16_at(data, at + units * 2)? != 0 { units += 1 }
+    if units == PACKAGE_NAME_UNITS { return "" }
+    let name = std.bytes.Bytes.new()
+    push_units(mut name, data, at, units)?
+    std.text.from_utf8_lossy(name)
+}
+
+/// Finds the package called `name`, or the first one if no name is given.
+pub fn Table.package(table: Table, name: Option<str>) -> Package fails { biopsy.Failure } {
+    for p in table.packages {
+        let .Some(wanted) = name else { return p.clone() }
+        if p.name == wanted { return p.clone() }
+    }
+    fail biopsy.Failure { message: if name is .Some(wanted) { "there is no package $wanted" } else { "the resource table has no packages" } }
+}
+
+pub fn Table.package_names(table: Table) -> Vec<str> { [p.name.clone() for p in table.packages] }
+
+/// Finds the tables of the type called `name`, one for each configuration.
+priv fn Table.types(table: Table, package: Package, name: str) -> Vec<TypeTable> fails { biopsy.Failure } {
+    let data = table.data
+    let budget = TextBudget {}
+    let id: u32 = 0
+    while id < package.types.count && string_at(mut budget, data, package.types, id)? != name { id += 1 }
+    if id == package.types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
+    id += 1
+    let found: Vec<TypeTable> = []
+    let declared = false
+    let at = package.content.at + package.content.header
+    while at < package.content.end() {
+        let child = read_chunk(data, at)?
+        at = child.end()
+        if (child.kind != TYPE && child.kind != TYPE_SPEC) || u8_at(data, child.at + 8)?.to_u32() != id { continue }
+        if child.kind == TYPE_SPEC { declared = true } else { found.push(read_type(data, child)?) }
+    }
+    if !declared { fail damaged("the type $name is not declared") }
+    found
+}
+
+priv fn read_type(data: [u8], chunk: Chunk) -> TypeTable fails { biopsy.Failure } {
+    let configuration = read_configuration(data, chunk.at + 20)?
+    TypeTable {
+        flags: u8_at(data, chunk.at + 9)?
+        entry_count: u32_at(data, chunk.at + 12)?.to_u64()
+        entries_at: chunk.at + u32_at(data, chunk.at + 16)?.to_u64()
+        offsets_at: chunk.at + 20 + configuration.fields.len()
+        configuration
+    }
+}
+
+/// The names of the configurations that a type has values for.
+pub fn Table.configurations(table: Table, package: Package, type_name: str) -> Vec<str> fails { biopsy.Failure } {
+    [t.configuration.folder_name() for t in table.types(package, type_name)?]
+}
+
+/// The type called `type_name` in the configuration called `configuration`.
+priv fn Table.type_in(table: Table, package: Package, type_name: str, configuration: str) -> TypeTable fails { biopsy.Failure } {
+    for t in table.types(package, type_name)? {
+        if t.configuration.folder_name() == configuration { return t }
+    }
+    fail biopsy.Failure { message: "the type $type_name has no configuration $configuration" }
+}
+
+/// Where the entries of a type begin, in the order of their numbers.
+priv fn entry_places(data: [u8], t: TypeTable) -> Vec<u64> fails { biopsy.Failure } {
+    let places: Vec<u64> = []
+    if (t.flags & SPARSE) != 0 {
+        let numbered: Vec<(u16, u64, u64)> = []
+        for i in 0..t.entry_count {
+            let offset = u16_at(data, t.offsets_at + i * 4 + 2)?.to_u64() * 4
+            numbered.push((u16_at(data, t.offsets_at + i * 4)?, i, t.entries_at + offset))
+        }
+        numbered.sort()
+        for i in 0..numbered.len() {
+            if i + 1 < numbered.len() && numbered[i + 1].0 == numbered[i].0 { continue }
+            places.push(numbered[i].2)
+        }
+        return places
+    }
+    for i in 0..t.entry_count {
+        if (t.flags & SHORT_OFFSETS) != 0 {
+            let offset = u16_at(data, t.offsets_at + i * 2)?
+            if offset != 0xffff { places.push(t.entries_at + offset.to_u64() * 4) }
+        } else {
+            let offset = u32_at(data, t.offsets_at + i * 4)?
+            if offset != NO_ENTRY { places.push(t.entries_at + offset.to_u64()) }
+        }
+    }
+    places
+}
+
+priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
+    let flags = u16_at(data, at + 2)?
+    if (flags & COMPACT) != 0 {
+        if (flags & COMPLEX) != 0 { fail damaged("an entry is of two kinds") }
+        let value = Value { kind: (flags >> 8).to_u8(), data: u32_at(data, at + 4)? }
+        return Entry { key: u16_at(data, at)?.to_u32(), kind: .Single(value) }
+    }
+    let key = u32_at(data, at + 4)?
+    if (flags & COMPLEX) == 0 { return Entry { key, kind: .Single(read_value(data, at + 8)?) } }
+    Entry { key, kind: .Group { at: at + 16, count: u32_at(data, at + 12)? } }
+}
+
+/// Appends the names of all resources of a type in one configuration, a line for each.
+pub fn Table.push_names(
+    table: Table,
+    package: Package,
+    type_name: str,
+    configuration: str,
+    mut out: std.bytes.Bytes,
+) fails { biopsy.Failure } {
+    let budget = TextBudget {}
+    for at in entry_places(table.data, table.type_in(package, type_name, configuration)?)? {
+        let before = out.len()
+        push_string(mut out, table.data, package.keys, read_entry(table.data, at)?.key)?
+        out.push_byte('\n')
+        budget.spend(out.len() - before)?
+    }
+}
+
+/// Appends the values of the resource called `name`. There is a line for each entry with that name.
+pub fn Table.push_values(
+    table: Table,
+    package: Package,
+    type_name: str,
+    configuration: str,
+    name: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let budget = TextBudget {}
+    let key = std.bytes.Bytes.new()
+    for at in entry_places(table.data, table.type_in(package, type_name, configuration)?)? {
+        let entry = read_entry(table.data, at)?
+        load_string(mut key, mut budget, table.data, package.keys, entry.key)?
+        if !std.bytes.eq(key, name) { continue }
+        match entry.kind {
+            .Single(value) => table.push_table_value(mut out, mut budget, value)?,
+            .Group { at: first, count } => {
+                let values = read_group(table.data, first, count, mut budget)?
+                for i in 0..values.len() {
+                    if i > 0 { out.push_str(", ") }
+                    table.push_table_value(mut out, mut budget, values[i])?
+                }
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
+/// Reads the values of an array, a style or a plural. A name that comes again replaces the first value.
+priv fn read_group(
+    data: [u8],
+    at: u64,
+    count: u32,
+    mut budget: TextBudget,
+) -> Vec<Value> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let values: Vec<Value> = []
+    let places: std.SecureMap<u32, u64> = std.SecureMap.new()?
+    for i in 0..count.to_u64() {
+        budget.spend(12)?
+        let name = u32_at(data, at + i * 12)?
+        let value = read_value(data, at + i * 12 + 4)?
+        let known: Option<u64> = try places.get(name)
+        if known is .Some(place) {
+            values[place] = value
+        } else {
+            places.insert(name, values.len())
+            values.push(value)
+        }
+    }
+    values
+}
+
+priv fn Table.push_table_value(
+    table: Table,
+    mut out: std.bytes.Bytes,
+    mut budget: TextBudget,
+    value: Value,
+) fails { biopsy.Failure } {
+    if value.kind == STRING && value.data >= table.strings.count { fail damaged("string ${value.data} is missing") }
+    let before = out.len()
+    push_value(mut out, table.data, table.strings, value)?
+    budget.spend(out.len() - before)?
+}

@@ -1,0 +1,153 @@
+namespace biopsy.resources
+
+/// A configuration with single bytes set, given as places and values.
+priv fn test_configuration(size: u32, bytes: [(u64, u8)]) -> Vec<u8> {
+    let fields = std.Vec.filled(size.to_u64(), 0u8)
+    fields[0] = size.to_u8()
+    for b in bytes { fields[b.0] = b.1 }
+    fields
+}
+
+priv fn folder(size: u32, bytes: [(u64, u8)]) -> str fails { biopsy.Failure } {
+    read_configuration(test_configuration(size, bytes), 0)?.folder_name()
+}
+
+test "configurations are called like the folders of a project" {
+    assert folder(28, [])? == "default"
+    assert folder(64, [(19, 0x80), (50, 1)])? == "default"
+    assert folder(64, [(60, 1)])? == ""
+    assert folder(32, [(8, 'p'), (9, 't'), (10, 'B'), (11, 'R'), (24, 21)])? == "pt-rBR-v21"
+    assert folder(28, [(8, 0xad), (9, 0x05)])? == "fil"
+    assert folder(28, [(10, 0xa4), (11, 0x24)])? == "r419"
+    assert folder(48, [(8, 's'), (9, 'r'), (36, 'L'), (37, 'a'), (38, 't'), (39, 'n')])? == "b+sr+Latn"
+    assert folder(64, [(12, 2), (30, 0x58), (31, 2), (14, 0x40), (15, 1), (29, 0x23), (26, 1), (24, 26)])? == "sw600dp-land-car-night-xhdpi-v26.1"
+    assert folder(64, [(28, 0x94), (13, 3), (16, 2), (17, 1), (18, 6), (20, 1)])? == "ldrtl-xlarge-notlong-finger-keyshidden-qwerty-navexposed-nonav-1x0"
+    assert folder(64, [(48, 2), (49, 6), (19, 2)])? == "feminine-round-lowdr-widecg"
+    assert (try folder(24, [])).is_err()
+}
+
+/// One entry: its key, its flags and what follows its head.
+priv fn test_entry(key: u32, flags: u16, rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(8)
+    out.push_u16_le(flags)
+    out.push_u32_le(key)
+    out.push_bytes(rest)
+    out
+}
+
+priv fn test_value(kind: u8, data: u32) -> Vec<u8> { test_numbers([8 | (kind.to_u32() << 24), data]) }
+
+priv fn test_type(flags: u8, configuration: [u8], count: u32, offsets: [u8], entries: [u8]) -> Vec<u8> {
+    let start = 20 + configuration.len().to_u32() + offsets.len().to_u32()
+    let head = test_numbers([1 | (flags.to_u32() << 8), count, start])
+    head.push_bytes(configuration)
+    let body = offsets.to_vec()
+    body.push_bytes(entries)
+    test_chunk(TYPE, head, body)
+}
+
+/// Entries that show every way to store a value, with the keys "one", "two" and "three".
+priv fn test_entries() -> Vec<u8> {
+    let group = test_numbers([0, 3])
+    for item in [(5u32, 1u32), (6u32, 2u32), (5u32, 3u32)] {
+        group.push_u32_le(item.0)
+        group.push_bytes(test_value(INT_DECIMAL, item.1))
+    }
+    let entries = test_entry(0, 0, test_value(STRING, 1))
+    entries.push_bytes(test_numbers([1 | ((COMPACT.to_u32() | (BOOLEAN.to_u32() << 8)) << 16), 1]))
+    entries.push_bytes(test_entry(2, COMPLEX, group))
+    entries
+}
+
+/// A table with the package "app" and the type "string" in three configurations, one for each way
+/// to store where the entries are.
+priv fn test_table() -> Vec<u8> {
+    let entries = test_entries()
+    let types = test_pool(["string"], false)
+    let keys = test_pool(["one", "two", "three"], true)
+    let content = types.clone()
+    content.push_bytes(keys)
+    content.push_bytes(test_chunk(TYPE_SPEC, test_numbers([1, 0]), []))
+    content.push_bytes(test_type(0, test_configuration(64, []), 4, test_numbers([0, NO_ENTRY, 16, 24]), entries))
+    let short: Vec<u8> = []
+    for offset in [6u16, 0xffff, 4, 0] { short.push_u16_le(offset) }
+    content.push_bytes(test_type(SHORT_OFFSETS, test_configuration(64, [(12, 2)]), 4, short, entries))
+    let sparse: Vec<u8> = []
+    for number in [9u16, 6, 3, 4, 9, 0] { sparse.push_u16_le(number) }
+    content.push_bytes(test_type(SPARSE, test_configuration(64, [(12, 1)]), 3, sparse, entries))
+    let head = test_numbers([127])
+    for i in 0..128 { head.push_u16_le(if i < 3 { b"app"[i].to_u16() } else { 0 }) }
+    head.push_bytes(test_numbers([288, 0, 288 + types.len().to_u32(), 0, 0]))
+    let body = test_pool(["zero", "text"], true)
+    body.push_bytes(test_chunk(PACKAGE, head, content))
+    test_chunk(TABLE, test_numbers([1]), body)
+}
+
+priv fn names(data: [u8], configuration: str) -> str fails { biopsy.Failure } {
+    let out = std.bytes.Bytes.new()
+    let table = Table.read(data)?
+    table.push_names(table.package(.None)?, "string", configuration, mut out)?
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn value(
+    data: [u8],
+    configuration: str,
+    name: str,
+) -> str needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let table = Table.read(data)?
+    table.push_values(table.package(.None)?, "string", configuration, name, mut out)?
+    std.text.from_utf8_lossy(out)
+}
+
+test "a table gives its packages, configurations and names" {
+    let data = test_table()
+    let table = Table.read(data)?
+    assert table.package_names() == ["app"]
+    assert table.package(.Some("app"))?.name == "app"
+    assert (try table.package(.Some("other"))).is_err()
+    assert table.configurations(table.package(.None)?, "string")? == ["default", "land", "port"]
+    assert (try table.configurations(table.package(.None)?, "color")).is_err()
+    assert names(data, "default")? == "one\ntwo\nthree\n"
+    assert names(data, "land")? == "three\ntwo\none\n"
+    assert names(data, "port")? == "two\none\n"
+    assert (try names(data, "night")).is_err()
+}
+
+test "a table gives the values of a resource" {
+    provide { std.sys.Host } {
+        let data = test_table()
+        assert value(data, "default", "one")? == "text\n"
+        assert value(data, "land", "two")? == "true\n"
+        assert value(data, "default", "three")? == "3, 2\n"
+        assert value(data, "port", "three")? == ""
+    }
+}
+
+test "damaged tables are refused or read, but never crash" (seed: u64) {
+    provide { std.sys.Host } {
+        let whole = test_table()
+        let state = seed * 7919 + 1
+        let read: u64 = 0
+        let refused: u64 = 0
+        for round in 0..4000 {
+            let data = whole.clone()
+            for _ in 0..round % 4 + 1 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = (state >> 8) % data.len()
+                state = (state * 1103515245 + 12345) & 2147483647
+                let kind = state >> 28
+                data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { (state >> 16).to_u8() }
+            }
+            if round % 5 == 0 { data.truncate((state >> 8) % data.len()) }
+            for configuration in ["default", "land", "port"] {
+                let listed: Option<str> = try names(data, configuration)
+                if listed.is_some() { read += 1 } else { refused += 1 }
+                let _: Option<str> = try value(data, configuration, "three")
+            }
+        }
+        assert read > 0 && refused > 0
+    }
+}

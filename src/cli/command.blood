@@ -44,8 +44,44 @@ pub fn commands() -> Vec<Command> {
         Command { subject: "manifest", verb: "target-sdk", help: "Prints the Android version the app is made for." }
         Command { subject: "manifest", verb: "permissions", help: "Prints the permissions the app asks for." }
         Command { subject: "manifest", verb: "debuggable", help: "Prints if the app is debuggable." }
+        Command { subject: "resources", verb: "packages", help: "Prints the packages in the resource table." }
+        Command {
+            subject: "resources"
+            verb: "configs"
+            help: "Prints the configurations of a type."
+            switches: [resource_type(), table_package()]
+        }
+        Command {
+            subject: "resources"
+            verb: "value"
+            help: "Prints the value of a resource."
+            switches: [
+                resource_type()
+                configuration()
+                Switch { name: "name", takes_value: true, help: "The name of the resource." }
+                table_package()
+            ]
+        }
+        Command {
+            subject: "resources"
+            verb: "names"
+            help: "Prints the names of the resources of a type."
+            switches: [resource_type(), configuration(), table_package()]
+        }
+        Command {
+            subject: "resources"
+            verb: "xml"
+            help: "Prints a binary XML file as text."
+            switches: [Switch { name: "file", takes_value: true, help: "File path within the APK." }]
+        }
     ]
 }
+
+priv fn resource_type() -> Switch { Switch { name: "type", takes_value: true, help: "The type of the resource, e.g. string." } }
+
+priv fn configuration() -> Switch { Switch { name: "config", takes_value: true, help: "The configuration, e.g. default or land." } }
+
+priv fn table_package() -> Switch { Switch { name: "package", takes_value: true, help: "The package, if there is more than one." } }
 
 /// What the person typed after the name of the command.
 pub struct Input {

@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat` and every
-`manifest` command. `biopsy --help` lists them with their options.
+So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat`, and every
+`manifest` and `resources` command. `biopsy --help` lists them with their options.
 
 ## The same output
 
@@ -37,11 +37,14 @@ Different on purpose:
 - An unknown command ends with status 1. apkanalyzer prints its help and ends with 0.
 - A missing file is an error for `apk file-size`. apkanalyzer prints `-1` and ends with 0.
 - An APK with encrypted entries or unknown packing methods can still be listed.
-- The decimal sign is always a point, in sizes and in XML. apkanalyzer uses the one of your language.
-- In XML a decimal number above 10^19 can, in rare cases, end in another digit, because Java's own
+- The decimal sign is always a point, in sizes, values and XML. apkanalyzer uses the one of your language.
+- A decimal value above 10^19 can, in rare cases, end in another digit, because Java's own
   arithmetic overflows there.
 - `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
   as one whose version code is a reference.
+- A `resources` command looks only at the parts it needs, so it can answer although another part is
+  damaged.
+- `resources xml` does not care what the APK is called. apkanalyzer wants a name that ends in `.apk`.
 
 ## License
 

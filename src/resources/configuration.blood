@@ -1,0 +1,142 @@
+namespace biopsy.resources
+
+const SMALLEST_CONFIGURATION: u64 = 28
+
+const ORIENTATIONS: [str; 2] = ["port", "land"]
+const SCREEN_SIZES: [str; 4] = ["small", "normal", "large", "xlarge"]
+const UI_TYPES: [str; 6] = ["desk", "car", "television", "appliance", "watch", "vrheadset"]
+const TOUCH_SCREENS: [str; 3] = ["notouch", "", "finger"]
+const KEYBOARDS: [str; 3] = ["nokeys", "qwerty", "12key"]
+const KEYBOARD_STATES: [str; 3] = ["keysexposed", "keyshidden", "keyssoft"]
+const NAVIGATIONS: [str; 4] = ["nonav", "dpad", "trackball", "wheel"]
+const GENDERS: [str; 3] = ["neuter", "feminine", "masculine"]
+
+/// When a resource applies, such as the language or the screen size. Older tables store fewer
+/// fields; what is missing counts as zero.
+@derive(Copy)
+struct Configuration {
+    fields: [u8]
+}
+
+priv fn read_configuration(data: [u8], at: u64) -> Configuration fails { biopsy.Failure } {
+    let size = u32_at(data, at)?.to_u64()
+    if size < SMALLEST_CONFIGURATION || size > data.len() - at { fail damaged("a configuration has a wrong size") }
+    Configuration { fields: data[at..at + size] }
+}
+
+priv fn Configuration.byte(c: Configuration, at: u64) -> u8 { if at < c.fields.len() { c.fields[at] } else { 0 } }
+
+priv fn Configuration.short(c: Configuration, at: u64) -> u64 { c.byte(at).to_u64() | (c.byte(at + 1).to_u64() << 8) }
+
+/// Joins the parts of a name with `-`.
+priv struct ConfigurationName {
+    text: str = ""
+}
+
+priv fn ConfigurationName.add(mut name: ConfigurationName, part: str) {
+    if part.is_empty() { return }
+    if !name.text.is_empty() { name.text.push("-") }
+    name.text.push(part)
+}
+
+/// Adds the name for `value`, which counts from 1. Zero and values without a name add nothing.
+priv fn ConfigurationName.add_choice(mut name: ConfigurationName, names: [str], value: u8) {
+    if value > 0 && value.to_u64() <= names.len() { name.add(names[value.to_u64() - 1]) }
+}
+
+priv fn ConfigurationName.add_number(mut name: ConfigurationName, prefix: str, value: u64, suffix: str) {
+    if value > 0 { name.add("$prefix$value$suffix") }
+}
+
+/// The name of a configuration as in the folders of an Android project, such as `sw600dp-land`.
+pub fn Configuration.folder_name(c: Configuration) -> str {
+    let name = ConfigurationName {}
+    name.add_number("mcc", c.short(4), "")
+    name.add_number("mnc", c.short(6), "")
+    c.add_locale(mut name)
+    name.add_choice(GENDERS, c.byte(19) & 3)
+    let layout = c.byte(28)
+    name.add_choice(["ldltr", "ldrtl"], layout >> 6)
+    name.add_number("sw", c.short(30), "dp")
+    name.add_number("w", c.short(32), "dp")
+    name.add_number("h", c.short(34), "dp")
+    name.add_choice(SCREEN_SIZES, layout & 15)
+    name.add_choice(["notlong", "long"], (layout >> 4) & 3)
+    name.add_choice(["notround", "round"], c.byte(48) & 3)
+    name.add_choice(["lowdr", "highdr"], (c.byte(49) >> 2) & 3)
+    name.add_choice(["nowidecg", "widecg"], c.byte(49) & 3)
+    name.add_choice(ORIENTATIONS, c.byte(12))
+    let mode = c.byte(29)
+    if (mode & 15) > 1 { name.add_choice(UI_TYPES, (mode & 15) - 1) }
+    name.add_choice(["notnight", "night"], (mode >> 4) & 3)
+    name.add(density_name(c.short(14)))
+    name.add_choice(TOUCH_SCREENS, c.byte(13))
+    name.add_choice(KEYBOARD_STATES, c.byte(18) & 3)
+    name.add_choice(KEYBOARDS, c.byte(16))
+    name.add_choice(["navexposed", "navhidden"], (c.byte(18) >> 2) & 3)
+    name.add_choice(NAVIGATIONS, c.byte(17))
+    if c.short(20) > 0 || c.short(22) > 0 { name.add("${c.short(20)}x${c.short(22)}") }
+    if c.short(24) > 0 { name.add(if c.short(26) > 0 { "v${c.short(24)}.${c.short(26)}" } else { "v${c.short(24)}" }) }
+    if name.text.is_empty() && c.is_default() { "default" } else { name.text }
+}
+
+/// Whether nothing is set. Bytes that no field uses do not count.
+priv fn Configuration.is_default(c: Configuration) -> bool {
+    for i in 4..c.fields.len() {
+        let used = if i == 19 { c.fields[i] & 3 } else if i == 50 || i == 51 { 0 } else { c.fields[i] }
+        if used != 0 { return false }
+    }
+    true
+}
+
+/// Adds the language and region. The long form begins with `b+` and is needed for a script or a variant.
+priv fn Configuration.add_locale(c: Configuration, mut name: ConfigurationName) {
+    let language = unpack_letters(c.byte(8), c.byte(9), 'a')
+    let country = unpack_letters(c.byte(10), c.byte(11), '0')
+    let script = if c.fields.len() >= 48 { c.text(36, 40) } else { "" }
+    let variant = if c.fields.len() >= 48 { c.text(40, 48) } else { "" }
+    if script.is_empty() && variant.is_empty() {
+        name.add(language)
+        if !country.is_empty() { name.add("r$country") }
+        return
+    }
+    let long = "b+$language"
+    for part in [script, country, variant] {
+        if !part.is_empty() {
+            long.push("+")
+            long.push(part)
+        }
+    }
+    name.add(long)
+}
+
+/// The text between two places, up to the first zero.
+priv fn Configuration.text(c: Configuration, from: u64, to: u64) -> str {
+    let end = c.fields.find_byte(from, to, 0)
+    std.text.from_utf8_lossy(c.fields[from..end])
+}
+
+/// Two bytes hold two letters, or three packed ones if the first bit is set.
+priv fn unpack_letters(first: u8, second: u8, base: u8) -> str {
+    if first == 0 && second == 0 { return "" }
+    if (first & 0x80) == 0 { return std.text.from_utf8_lossy([first, second]) }
+    let packed = (first.to_u16() << 8) | second.to_u16()
+    let letters = [(packed & 31).to_u8() + base, ((packed >> 5) & 31).to_u8() + base, ((packed >> 10) & 31).to_u8() + base]
+    std.text.from_utf8_lossy(letters)
+}
+
+priv fn density_name(density: u64) -> str {
+    match density {
+        0 => "",
+        120 => "ldpi",
+        160 => "mdpi",
+        213 => "tvdpi",
+        240 => "hdpi",
+        320 => "xhdpi",
+        480 => "xxhdpi",
+        640 => "xxxhdpi",
+        65534 => "anydpi",
+        65535 => "nodpi",
+        _ => "${density}dpi",
+    }
+}
