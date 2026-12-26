@@ -137,7 +137,7 @@ priv fn Search.longest_match(mut s: Search, data: [u8], origin: u64, first: u64,
                     next = s.previous[next & WINDOW_MASK].to_u64()
                     steps -= 1
                 }
-                // Following fewer groups is slower and finds the same match.
+                // Fewer groups find the same match. The limit keeps this walk from costing more than it saves.
                 if steps == 0 { break }
                 if next + shift < link + k {
                     link = next
