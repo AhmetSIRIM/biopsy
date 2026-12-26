@@ -260,7 +260,7 @@ pub fn Lines.next_value(mut lines: Lines, name: str) -> bool needs { std.sys.Ran
     while lines.next_entry()? is .Some(entry) {
         if other_key == .Some(entry.key) { continue }
         lines.line.clear()
-        if entry.key != NO_STRING { push_string(mut lines.line, lines.data, lines.keys, entry.key)? }
+        push_string(mut lines.line, lines.data, lines.keys, entry.key)?
         lines.budget.spend(lines.line.len())?
         if !std.bytes.eq(lines.line, name) {
             other_key = .Some(entry.key)

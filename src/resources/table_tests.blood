@@ -132,7 +132,7 @@ test "a table gives the values of a resource" {
 
 test "the lines before a damaged entry are made" {
     provide { std.sys.Host } {
-        for key in [8u32, 9] {
+        for key in [NO_STRING, 9] {
             let entries = test_entry(0, 0, test_value(STRING, 1))
             entries.push_bytes(test_entry(key, 0, test_value(STRING, 1)))
             entries.push_bytes(std.Vec.filled(40, 0u8))
