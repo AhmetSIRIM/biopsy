@@ -119,16 +119,23 @@ priv fn Configuration.add_locale(c: Configuration, mut name: ConfigurationName) 
 /// The text between two places, up to the first zero.
 priv fn Configuration.text(c: Configuration, from: u64, to: u64) -> str {
     let end = c.fields.find_byte(from, to, 0)
-    std.text.from_utf8_lossy(c.fields[from..end])
+    ascii_text(c.fields[from..end])
+}
+
+/// Decodes ASCII. Java puts U+FFFD in place of every other byte.
+priv fn ascii_text(bytes: [u8]) -> str {
+    let text = std.bytes.Bytes.new()
+    for b in bytes { if b < 0x80 { text.push_byte(b) } else { text.push_str("\u{fffd}") } }
+    std.text.from_utf8_lossy(text)
 }
 
 /// Two bytes hold two letters, or three packed ones if the first bit is set.
 priv fn unpack_letters(first: u8, second: u8, base: u8) -> str {
     if first == 0 && second == 0 { return "" }
-    if (first & 0x80) == 0 { return std.text.from_utf8_lossy([first, second]) }
+    if (first & 0x80) == 0 { return ascii_text([first, second]) }
     let packed = (first.to_u16() << 8) | second.to_u16()
     let letters = [(packed & 31).to_u8() + base, ((packed >> 5) & 31).to_u8() + base, ((packed >> 10) & 31).to_u8() + base]
-    std.text.from_utf8_lossy(letters)
+    ascii_text(letters)
 }
 
 priv fn density_name(density: u64) -> str {

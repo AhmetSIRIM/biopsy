@@ -36,6 +36,11 @@ test "the fields of a configuration count only as a whole group" {
     assert folder(51, [(50, 1)])? == ""
 }
 
+test "bytes that are not ASCII become question characters in names" {
+    assert folder(48, [(36, 0xc3), (37, 0xa9)])? == "b++\u{fffd}\u{fffd}"
+    assert folder(28, [(8, 'a'), (9, 0x80)])? == "a\u{fffd}"
+}
+
 /// One entry: its key, its flags and what follows its head.
 priv fn test_entry(key: u32, flags: u16, rest: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
