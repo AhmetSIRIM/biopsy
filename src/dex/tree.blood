@@ -24,14 +24,11 @@ pub struct Node {
     /// Its place among the children of its parent may be wrong.
     unsorted: bool = false
     text: u32
-    name_at: u32
-    name_len: u32
+    name: Span
     parent: u32
     first_child: u32 = 4294967295
     last_child: u32 = 4294967295
     next: u32 = 4294967295
-    /// The hash of its name and its parent.
-    place: u32
     pub defined_methods: u32 = 0
     pub methods: u32 = 0
     pub size: u64 = 0
@@ -44,52 +41,29 @@ pub struct Node {
 pub struct PackageTree {
     listings: Vec<Listing>
     nodes: Vec<Node>
-    index: NodeIndex
+    index: HashIndex
     unsorted: Vec<u32>
     key: std.crypto.SipKey
 }
 
-/// Finds nodes by parent, kind and name: a hash table of node numbers, with open addressing.
-struct NodeIndex {
-    slots: Vec<u32>
-    used: u64 = 0
-}
-
 pub fn PackageTree.new(key: std.crypto.SipKey) -> PackageTree {
-    let root = Node { kind: .Package, text: 0, name_at: 0, name_len: 0, parent: NONE, place: 0 }
-    PackageTree { listings: [], nodes: [root], index: NodeIndex { slots: Vec.filled(65536, NONE) }, unsorted: [], key }
+    let index = HashIndex.new()
+    index.add(0)
+    let root = Node { kind: .Package, text: 0, name: span_between(0, 0), parent: NONE }
+    PackageTree { listings: [], nodes: [root], index, unsorted: [], key }
 }
 
-priv fn PackageTree.name(tree: PackageTree, node: Node) -> [u8] {
-    tree.listings[node.text].text.view_range(node.name_at.to_u64(), node.name_at.to_u64() + node.name_len.to_u64())
-}
+priv fn PackageTree.name(tree: PackageTree, node: Node) -> [u8] { node.name.of(tree.listings[node.text].text) }
 
-/// Mixes the hash of a name with the place of the node.
-@overflow(wrap)
-priv fn place_hash(hash: u64, parent: u32, kind: NodeKind) -> u32 {
+/// The hash of a node, made from that of its name.
+priv fn node_hash(name_hash: u64, parent: u32, kind: NodeKind) -> u64 {
     let salt: u64 = match kind { .Package => 0, .Class => 1, .Method => 2, .Field => 3 }
-    let mixed = (hash ^ (parent.to_u64() * 4 + salt)) * 0x9E3779B97F4A7C15
-    (mixed >> 32).to_u32()
-}
-
-priv fn NodeIndex.insert(mut index: NodeIndex, place: u32, node: u32) {
-    let mask = index.slots.len() - 1
-    let slot = place.to_u64() & mask
-    while index.slots[slot] != NONE { slot = (slot + 1) & mask }
-    index.slots[slot] = node
-    index.used += 1
-}
-
-priv fn PackageTree.grow_index(mut tree: PackageTree) {
-    if tree.index.used < tree.index.slots.len() / 2 { return }
-    let larger = NodeIndex { slots: Vec.filled(tree.index.slots.len() * 2, NONE) }
-    for i in 1..tree.nodes.len() { larger.insert(tree.nodes[i].place, i.to_u32()) }
-    tree.index = larger
+    mixed_hash(name_hash, parent.to_u64() * 4 + salt)
 }
 
 /// Finds or adds a package or class.
 priv fn PackageTree.child(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 {
-    let hash = tree.key.hash13(tree.listings[text].text.view_range(name.at, name.at + name.len))
+    let hash = tree.key.hash13(name.of(tree.listings[text].text))
     tree.hashed_child(parent, kind, text, name, hash)
 }
 
@@ -102,45 +76,49 @@ priv fn PackageTree.hashed_child(
     name: Span,
     hash: u64,
 ) -> u32 {
-    let place = place_hash(hash, parent, kind)
-    let mask = tree.index.slots.len() - 1
-    let slot = place.to_u64() & mask
-    let wanted = tree.listings[text].text.view_range(name.at, name.at + name.len)
-    while tree.index.slots[slot] != NONE {
-        let found = tree.index.slots[slot]
-        let node = tree.nodes[found]
-        if node.place == place && node.parent == parent && node.kind == kind && std.slice.eq(tree.name(node), wanted) {
-            return found
-        }
-        slot = (slot + 1) & mask
+    let place = node_hash(hash, parent, kind)
+    let wanted = name.of(tree.listings[text].text)
+    let found = tree.index.find(place) { i =>
+        let node = tree.nodes[i]
+        node.parent == parent && node.kind == kind && std.slice.eq(tree.name(node), wanted)
     }
+    if found != NONE { return found }
+    tree.append(parent, kind, text, name, place)
+}
+
+/// Adds a child at the end of `parent`.
+priv fn PackageTree.append(
+    mut tree: PackageTree,
+    parent: u32,
+    kind: NodeKind,
+    text: u32,
+    name: Span,
+    place: u64,
+) -> u32 {
     let id = tree.nodes.len().to_u32()
-    tree.index.slots[slot] = id
-    tree.index.used += 1
-    let removed = kind is .Package
-    tree.nodes.push(Node { kind, removed, text, name_at: name.at.to_u32(), name_len: name.len.to_u32(), parent, place })
+    tree.index.add(place)
+    tree.nodes.push(Node { kind, removed: kind is .Package, text, name, parent })
     let last = tree.nodes[parent].last_child
     if last == NONE { tree.nodes[parent].first_child = id } else { tree.nodes[last].next = id }
     tree.nodes[parent].last_child = id
-    tree.grow_index()
     id
 }
 
 /// Finds or adds a class, with the packages around it.
 priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 fails { biopsy.Failure } {
     let parent = ROOT
-    let end = name.at + name.len
-    let at = name.at
+    let at = name.at.to_u64()
+    let end = at + name.len.to_u64()
     let dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
     let depth: u64 = 0
     while dot < end {
         if depth == DEEPEST_PACKAGE { fail damaged("too many packages inside each other") }
-        parent = tree.child(parent, .Package, text, Span { at, len: dot - at })
+        parent = tree.child(parent, .Package, text, span_between(at, dot))
         at = dot + 1
         dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
         depth += 1
     }
-    tree.child(parent, .Class, text, Span { at, len: end - at })
+    tree.child(parent, .Class, text, span_between(at, end))
 }
 
 /// Reads the dex files of an APK, several at once, into one tree.

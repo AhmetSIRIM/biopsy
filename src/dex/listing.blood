@@ -1,14 +1,18 @@
 namespace biopsy.dex
 
-/// Ends a list of numbers in which each entry points to the next.
-const NONE: u32 = 4294967295
-
-/// A piece of the text of a [Listing].
+/// A piece of a text, such as that of a [Listing].
 @derive(Copy)
 pub struct Span {
-    at: u64
-    len: u64
+    at: u32
+    len: u32
 }
+
+@inline
+pub fn span_between(at: u64, end: u64) -> Span { Span { at: at.to_u32(), len: (end - at).to_u32() } }
+
+/// The piece itself.
+@inline
+pub fn Span.of(span: Span, text: [u8]) -> [u8] { text[span.at.to_u64()..span.at.to_u64() + span.len.to_u64()] }
 
 /// A field or method as `dex packages` shows it.
 @derive(Copy)
@@ -83,15 +87,15 @@ pub fn File.list(file: File, key: std.crypto.SipKey) -> Listing fails { biopsy.F
 priv fn Lister.span_from(lister: Lister, start: u64) -> Span fails { biopsy.Failure } {
     let end = lister.listing.text.len()
     if end > lister.longest_text { fail damaged("its names are too long") }
-    Span { at: start, len: end - start }
+    span_between(start, end)
 }
 
 /// Appends a piece of the text once more.
 @inline
 priv fn Lister.push_span(mut lister: Lister, span: Span) {
     let at = lister.listing.text.len()
-    lister.listing.text.resize(at + span.len, 0)
-    lister.listing.text.copy_within(at, span.at, span.len)
+    lister.listing.text.resize(at + span.len.to_u64(), 0)
+    lister.listing.text.copy_within(at, span.at.to_u64(), span.len.to_u64())
 }
 
 /// Appends a type as it is written in Java source, such as `int[]` for `[I`.
@@ -165,7 +169,7 @@ priv fn Lister.push_member(
     size: u64,
 ) fails { biopsy.Failure } {
     let name = lister.span_from(start)?
-    let hash = lister.key.hash13(lister.listing.text.view_range(start, start + name.len))
+    let hash = lister.key.hash13(name.of(lister.listing.text))
     lister.listing.members.push(ListedMember { name, hash, size: size.to_u32(), is_method, defined })
 }
 
@@ -198,7 +202,7 @@ priv fn Lister.add_method(
     let return_type = lister.type_name(proto.return_type)?
     let start = lister.listing.text.len()
     let name = file.string(method.name)?
-    if !is_constructor(name, lister.listing.text.view_range(return_type.at, return_type.at + return_type.len)) {
+    if !is_constructor(name, return_type.of(lister.listing.text)) {
         lister.push_span(return_type)
         lister.listing.text.push_byte(' ')
     }
