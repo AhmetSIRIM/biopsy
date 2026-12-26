@@ -8,6 +8,8 @@ pub struct Amount {
     /// These two tell the contents of files apart.
     pub checksum: u32 = 0
     pub unpacked: u64 = 0
+    /// How a file is packed.
+    pub method: u16 = 0
 }
 
 priv fn Amount.compare_content(a: Amount, b: Amount) -> std.Ordering { a.checksum.cmp(b.checksum).then(a.unpacked.cmp(b.unpacked)) }
@@ -27,6 +29,20 @@ pub struct Change {
 pub fn Change.size(change: Change) -> i64 { (change.after ?? Amount {}).size - (change.before ?? Amount {}).size }
 
 pub fn Change.methods(change: Change) -> i64 { (change.after ?? Amount {}).methods - (change.before ?? Amount {}).methods }
+
+/// Whether a file changed its size because it is packed in another way.
+pub fn Change.is_repacked(change: Change) -> bool {
+    if change.before is .Some(old) && change.after is .Some(new) {
+        old.method != new.method || old.compare_content(new) is .Equal
+    } else {
+        false
+    }
+}
+
+/// Whether a file has other content, or only one APK has it.
+pub fn Change.has_new_content(change: Change) -> bool {
+    if change.before is .Some(old) && change.after is .Some(new) { !(old.compare_content(new) is .Equal) } else { true }
+}
 
 /// Sorts items by name and adds up those with the same name.
 pub fn add_up(move items: Vec<Item>) -> Vec<Item> {

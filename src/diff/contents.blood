@@ -50,7 +50,7 @@ pub fn Contents.read(
         parts[REST] -= packed
         if entry.is_folder(data) { continue }
         let name = entry.name(data)
-        let amount = Amount { size: packed, checksum: entry.checksum, unpacked: entry.unpacked }
+        let amount = Amount { size: packed, checksum: entry.checksum, unpacked: entry.unpacked, method: entry.method }
         if part_of(name) == CODE {
             code.push(Item { name: name.to_vec(), amount })
             continue
@@ -152,8 +152,11 @@ fn library_of(class: [u8]) -> [u8] {
 fn is_shortened(class: [u8]) -> bool {
     let first = class[..class.find_byte(0, class.len(), '.')]
     if first.len() > 2 && is_domain(first) || first == b"j$" { return false }
-    let package = class[..last_dot(class)]
-    if package.len() == 0 { return class.len() <= LONGEST_SHORT_NAME }
+    // Real packages such as `rx` have classes with longer names.
+    let dot = last_dot(class)
+    let own_at: u64 = if dot == 0 { 0 } else { dot + 1 }
+    if class.find_byte(own_at, class.len(), '$') - own_at > LONGEST_SHORT_NAME { return false }
+    let package = class[..dot]
     let start: u64 = 0
     while start < package.len() {
         let next = package.find_byte(start, package.len(), '.')

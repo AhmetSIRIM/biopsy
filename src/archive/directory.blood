@@ -29,7 +29,7 @@ const DEFLATED_COST: u64 = 8
 pub struct Entry {
     name_at: u64
     name_len: u64
-    method: u16
+    pub method: u16
     encrypted: bool
     pub checksum: u32
     pub packed: u64
