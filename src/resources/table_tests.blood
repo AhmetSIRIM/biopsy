@@ -26,6 +26,16 @@ test "configurations are called like the folders of a project" {
     assert (try folder(24, [])).is_err()
 }
 
+test "the fields of a configuration count only as a whole group" {
+    assert folder(32, [(30, 0x58), (31, 2)])? == "sw600dp"
+    assert folder(31, [(28, 2), (30, 0x58)])? == ""
+    assert folder(35, [(32, 200)])? == ""
+    assert folder(47, [(36, 'L'), (40, 'x')])? == ""
+    assert folder(51, [(48, 2)])? == ""
+    assert folder(52, [(50, 1)])? == "default"
+    assert folder(51, [(50, 1)])? == ""
+}
+
 /// One entry: its key, its flags and what follows its head.
 priv fn test_entry(key: u32, flags: u16, rest: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []

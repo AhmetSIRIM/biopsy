@@ -11,20 +11,26 @@ const KEYBOARD_STATES: [str; 3] = ["keysexposed", "keyshidden", "keyssoft"]
 const NAVIGATIONS: [str; 4] = ["nonav", "dpad", "trackball", "wheel"]
 const GENDERS: [str; 3] = ["neuter", "feminine", "masculine"]
 
+/// The sizes at which older tables end. Fields come in groups, and a group that is cut is not read.
+const GROUP_ENDS: [u64; 5] = [28, 32, 36, 48, 52]
+
 /// When a resource applies, such as the language or the screen size. Older tables store fewer
 /// fields; what is missing counts as zero.
 @derive(Copy)
 struct Configuration {
     fields: [u8]
+    read_to: u64
 }
 
 priv fn read_configuration(data: [u8], at: u64) -> Configuration fails { biopsy.Failure } {
     let size = u32_at(data, at)?.to_u64()
     if size < SMALLEST_CONFIGURATION || size > data.len() - at { fail damaged("a configuration has a wrong size") }
-    Configuration { fields: data[at..at + size] }
+    let read_to = GROUP_ENDS[0]
+    for end in GROUP_ENDS { if end <= size { read_to = end } }
+    Configuration { fields: data[at..at + size], read_to }
 }
 
-priv fn Configuration.byte(c: Configuration, at: u64) -> u8 { if at < c.fields.len() { c.fields[at] } else { 0 } }
+priv fn Configuration.byte(c: Configuration, at: u64) -> u8 { if at < c.read_to { c.fields[at] } else { 0 } }
 
 priv fn Configuration.short(c: Configuration, at: u64) -> u64 { c.byte(at).to_u64() | (c.byte(at + 1).to_u64() << 8) }
 
@@ -80,10 +86,10 @@ pub fn Configuration.folder_name(c: Configuration) -> str {
     if name.text.is_empty() && c.is_default() { "default" } else { name.text }
 }
 
-/// Whether nothing is set. Bytes that no field uses do not count.
+/// Whether nothing is set. The unused bytes among the known fields do not count, those behind them do.
 priv fn Configuration.is_default(c: Configuration) -> bool {
     for i in 4..c.fields.len() {
-        let used = if i == 19 { c.fields[i] & 3 } else if i == 50 || i == 51 { 0 } else { c.fields[i] }
+        let used = if i == 19 { c.fields[i] & 3 } else if (i == 50 || i == 51) && i < c.read_to { 0 } else { c.fields[i] }
         if used != 0 { return false }
     }
     true
@@ -93,8 +99,8 @@ priv fn Configuration.is_default(c: Configuration) -> bool {
 priv fn Configuration.add_locale(c: Configuration, mut name: ConfigurationName) {
     let language = unpack_letters(c.byte(8), c.byte(9), 'a')
     let country = unpack_letters(c.byte(10), c.byte(11), '0')
-    let script = if c.fields.len() >= 48 { c.text(36, 40) } else { "" }
-    let variant = if c.fields.len() >= 48 { c.text(40, 48) } else { "" }
+    let script = if c.read_to >= 48 { c.text(36, 40) } else { "" }
+    let variant = if c.read_to >= 48 { c.text(40, 48) } else { "" }
     if script.is_empty() && variant.is_empty() {
         name.add(language)
         if !country.is_empty() { name.add("r$country") }
