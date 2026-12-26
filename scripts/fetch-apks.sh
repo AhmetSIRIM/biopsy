@@ -10,6 +10,9 @@ count="${2:-1000}"
 mkdir -p "${folder}"
 grep -v '^#' "${here}/apks.txt" | head -n "${count}" | while read -r sum name url; do
   file="${folder}/${name}.apk"
-  [[ -f "${file}" ]] || curl -fsSL --retry 3 -o "${file}" "${url}"
+  if [[ ! -f "${file}" ]]; then
+    curl -fsSL --retry 3 -o "${file}.part" "${url}"
+    mv "${file}.part" "${file}"
+  fi
   echo "${sum}  ${file}" | shasum -a 256 -c -
 done
