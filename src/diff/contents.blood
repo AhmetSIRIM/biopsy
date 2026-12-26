@@ -4,9 +4,10 @@ namespace biopsy.diff
 pub const PARTS: [str; 6] = ["Code", "Native libraries", "Resources", "Assets", "Other files", "Signature and zip data"]
 
 pub const CODE: u64 = 0
+const NATIVE: u64 = 1
 const REST: u64 = 5
 
-/// R8 rarely needs longer names, and real packages rarely consist of such short words only.
+/// R8 rarely needs longer names.
 const LONGEST_SHORT_NAME: u64 = 3
 
 /// What the report compares about one APK.
@@ -14,11 +15,15 @@ pub struct Contents {
     pub file_size: i64
     pub download_size: i64
     pub facts: biopsy.manifest.Facts
+    /// The size is the last version of Android with the permission, or -1.
     pub permissions: Vec<Item>
     /// Packed size of each of the [PARTS].
     pub parts: Vec<i64>
     /// All files but the dex files, which are in [Contents.libraries].
     pub files: Vec<Item>
+    /// The dex files, only to see if they changed.
+    pub code: Vec<Item>
+    pub processors: Vec<Item>
     pub libraries: Vec<Item>
     pub dex_files: i64
     pub references: i64
@@ -33,17 +38,26 @@ pub fn Contents.read(
 ) -> Contents needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
     let manifest = biopsy.archive.read_file(data, "AndroidManifest.xml")?
     let facts = biopsy.manifest.read_facts(biopsy.resources.decode_xml(manifest)?)?
-    let permissions = [Item { name: std.bytes.of_str(p), amount: Amount {} } for p in biopsy.resources.read_permissions(manifest)?]
     let parts: Vec<i64> = Vec.filled(PARTS.len(), 0)
     let files: Vec<Item> = []
+    let code: Vec<Item> = []
+    let processors: Vec<Item> = []
     parts[REST] = data.len().to_i64()
     for entry in biopsy.archive.read_entries(data)? {
         if entry.packed > data.len() { fail biopsy.Failure { message: "a file in $path is larger than the APK" } }
         let packed = entry.packed.to_i64()
         parts[part_of(entry.name(data))] += packed
         parts[REST] -= packed
-        if !entry.is_folder(data) && part_of(entry.name(data)) != CODE {
-            files.push(Item { name: for_all_processors(entry.name(data)), amount: Amount { size: packed, checksum: entry.checksum, unpacked: entry.unpacked } })
+        if entry.is_folder(data) { continue }
+        let name = entry.name(data)
+        let amount = Amount { size: packed, checksum: entry.checksum, unpacked: entry.unpacked }
+        if part_of(name) == CODE {
+            code.push(Item { name: name.to_vec(), amount })
+            continue
+        }
+        files.push(Item { name: for_all_processors(name), amount })
+        if part_of(name) == NATIVE {
+            processors.push(Item { name: name[4..name.find_byte(4, name.len(), '/')].to_vec(), amount: Amount {} })
         }
     }
     let dex_files = biopsy.dex.find_dex_files(data, path)?
@@ -66,20 +80,35 @@ pub fn Contents.read(
         walk.push_full_name(tree, mut name)
         let methods = node.defined_methods.to_i64()
         defined_methods += methods
-        libraries.push(Item { name: library_of(name).to_vec(), amount: Amount { size: node.size.to_i64(), methods } })
+        libraries.push(Item { name: (if mapping.is_none() && is_shortened(name) { SHORTENED } else { library_of(name) }).to_vec(), amount: Amount { size: node.size.to_i64(), methods } })
     }
     Contents {
         file_size: data.len().to_i64()
         download_size: biopsy.gzip.size_of_file(fd)?.to_i64()
         facts
-        permissions: add_up(permissions)
+        permissions: widest(biopsy.resources.read_all_permissions(manifest)?)
         parts
         files: add_up(files)
+        code: add_up(code)
+        processors: add_up(processors)
         libraries: add_up(libraries)
         dex_files: dex_count
         references
         defined_methods
     }
+}
+
+/// Keeps each permission once, with the latest version of Android that has it.
+fn widest(permissions: [biopsy.resources.Permission]) -> Vec<Item> {
+    let items = [Item { name: std.bytes.of_str(p.name), amount: Amount { size: p.max_sdk.to_i64() } } for p in permissions]
+    // -1 stands for no end, so it comes last.
+    items.sort_by { a, b => std.slice.cmp(a.name, b.name).then((a.amount.size == -1).cmp(b.amount.size == -1)).then(a.amount.size.cmp(b.amount.size)) }
+    let kept: Vec<Item> = []
+    for item in move items {
+        if kept.len() > 0 && kept[kept.len() - 1].name == item.name { kept.truncate(kept.len() - 1) }
+        kept.push(item)
+    }
+    kept
 }
 
 /// Names a native library once for all the processors it is built for.
@@ -93,36 +122,45 @@ priv fn for_all_processors(path: [u8]) -> Vec<u8> {
 /// The number of the part that a file belongs to.
 pub fn part_of(path: [u8]) -> u64 {
     if path.ends_with(b".dex") { return CODE }
-    if path.starts_with(b"lib/") { return 1 }
+    if path.starts_with(b"lib/") { return NATIVE }
     if path.starts_with(b"res/") || path == b"resources.arsc" { return 2 }
     if path.starts_with(b"assets/") { return 3 }
     4
 }
 
 pub const NO_PACKAGE: [u8] = b"Without a package"
-pub const SHORTENED: [u8] = b"Names shortened by R8"
+pub const SHORTENED: [u8] = b"Very short names, most likely from R8"
 
 /// Shortens the name of a class to the package that most likely names its library: three words
 /// behind a domain such as `com`, else two.
-///
-/// R8 gives out new short names in every build. Comparing them one by one would tell nothing, so
-/// they all go together.
 fn library_of(class: [u8]) -> [u8] {
     let package = class[..last_dot(class)]
-    if package.len() == 0 { return if class.len() <= LONGEST_SHORT_NAME { SHORTENED } else { NO_PACKAGE } }
+    if package.len() == 0 { return NO_PACKAGE }
     let most_words: u64 = if is_domain(package[..package.find_byte(0, package.len(), '.')]) { 3 } else { 2 }
-    let is_short = true
-    let words: u64 = 0
+    let end: u64 = 0
+    for _ in 0..most_words {
+        end = package.find_byte(end, package.len(), '.')
+        if end == package.len() { return package }
+        end += 1
+    }
+    package[..end - 1]
+}
+
+/// Whether R8 most likely made up the name. It gives out new short names in every build, so
+/// comparing them one by one would tell nothing. Some real packages are short too, such as
+/// `com.sun.jna`, but those begin with a domain.
+fn is_shortened(class: [u8]) -> bool {
+    let first = class[..class.find_byte(0, class.len(), '.')]
+    if first.len() > 2 && is_domain(first) || first == b"j$" { return false }
+    let package = class[..last_dot(class)]
+    if package.len() == 0 { return class.len() <= LONGEST_SHORT_NAME }
     let start: u64 = 0
-    let end = package.len()
     while start < package.len() {
         let next = package.find_byte(start, package.len(), '.')
-        is_short = is_short && next - start <= LONGEST_SHORT_NAME
-        words += 1
-        if words == most_words { end = next }
+        if next - start > LONGEST_SHORT_NAME { return false }
         start = next + 1
     }
-    if is_short { SHORTENED } else { package[..end] }
+    true
 }
 
 /// The place of the last dot, or 0 without one.

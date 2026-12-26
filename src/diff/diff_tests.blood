@@ -22,18 +22,32 @@ test "a file with a new name is no change" {
     assert names(changes) == "b -6 d 6 e 5 "
 }
 
+test "a file that is packed in another way or moved to another part is a change" {
+    let changes = compare(add_up([item("a", 5, 1), item("assets/b", 6, 2)]), add_up([item("c", 9, 1), item("res/d", 6, 2)]))
+    assert drop_renamed(mut changes) == 0
+    assert changes.len() == 4
+}
+
 test "classes are grouped by library" {
     assert library_of(b"com.google.android.material.Button") == b"com.google.android"
     assert library_of(b"androidx.core.view.a") == b"androidx.core"
     assert library_of(b"okio.Buffer") == b"okio"
     assert library_of(b"io.reactivex.Flow") == b"io.reactivex"
     assert library_of(b"Main") == NO_PACKAGE
-    assert library_of(b"A7.b.Long") == SHORTENED
-    assert library_of(b"a") == SHORTENED
+}
+
+test "only made-up names count as shortened" {
+    for name in ["A7.b.Long", "a", "z0.c"] { assert is_shortened(std.bytes.of_str(name)) }
+    for name in ["com.sun.jna.Pointer", "j$.net.URLEncoder", "okio.Buffer", "Main", "org.a.b"] {
+        assert !is_shortened(std.bytes.of_str(name))
+    }
 }
 
 test "text from an APK cannot act as Markdown" {
-    assert code("a`|b\n<img>@you") == "`a'\\|b <img>@you`"
+    assert code("a`|b\n<img>@you") == "`a'|b <img>@you`"
+    assert code("a\u{202E}b\u{85}c") == "`a?b?c`"
+    assert code("") == "(empty)"
+    assert in_table("`a|b`") == "`a\\|b`"
     let start = std.text.repeat("a", 80)
     let end = std.text.repeat("b", 80)
     assert code("${start}xyz$end") == "`$start...$end`"
@@ -54,9 +68,11 @@ priv fn app(native: i64, permission: str) -> Contents {
         file_size: 1000000 + native
         download_size: 500000
         facts: biopsy.manifest.Facts { application_id: .Some("app"), version_name: .Some("1.0"), version_code: .Some(1) }
-        permissions: [item(permission, 0, 0)]
+        permissions: [item(permission, -1, 0)]
         parts: [900000, native, 0, 0, 0, 100000]
         files: [item("lib/*/libnew.so", native, 1)]
+        code: [item("classes.dex", 900000, 1)]
+        processors: []
         libraries: []
         dex_files: 1
         references: 20
@@ -66,10 +82,41 @@ priv fn app(native: i64, permission: str) -> Contents {
 
 test "the report begins with the reason" {
     let text = report(app(100, "camera"), app(204900, "internet"))
-    assert text.starts_with("## APK size: +200 KB (976.7 KB → 1.1 MB, +20.5%)\n\nLargest change: **native libraries +200 KB**, above all `lib/*/libnew.so`.\n")
+    assert text.starts_with("## APK size: +200 KB (976.7 KB → 1.1 MB, +20.5%)\n\nLargest growth: **native libraries +200 KB**, above all `lib/*/libnew.so`. Download: 0 B.\n")
     assert text.contains("- Added `internet`\n") && text.contains("- Removed `camera`\n")
     assert !text.contains("Min SDK")
     let same = report(app(100, "camera"), app(100, "camera"))
     assert same.starts_with("## APK size: no change (976.7 KB)\n")
-    assert !same.contains("###")
+    assert !same.contains("###") && !same.contains("The code changed")
+}
+
+test "the reason goes in the direction of the whole APK and names no trifle" {
+    let before = app(0, "camera")
+    let after = app(300000, "camera")
+    before.parts[3] = 200000
+    before.files = [item("assets/large", 200000, 2)]
+    before.file_size += 200000
+    after.files = [item("lib/*/a.so", 100001, 3), item("lib/*/b.so", 100000, 4), item("lib/*/c.so", 99999, 5)]
+    let text = report(before, after)
+    assert text.contains("Largest growth: **native libraries +293 KB**. Download")
+    assert report(after, before).contains("Largest saving: **native libraries -293 KB**. Download")
+}
+
+test "code that changed without another size is mentioned" {
+    let after = app(100, "camera")
+    after.code = [item("classes.dex", 900000, 2)]
+    assert report(app(100, "camera"), after).contains("\nThe code changed, but not the size of any package.\n")
+}
+
+test "permissions show up to which version they go" {
+    let after = app(100, "camera")
+    after.permissions = [item("camera", 28, 0)]
+    assert report(app(100, "camera"), after).contains("- Changed `camera`: up to API 28, was on all versions\n")
+    let kept = widest([
+        biopsy.resources.Permission { name: "a", max_sdk: -1 }
+        biopsy.resources.Permission { name: "a", max_sdk: 28 }
+        biopsy.resources.Permission { name: "b", max_sdk: 30 }
+        biopsy.resources.Permission { name: "b", max_sdk: 29 }
+    ])
+    assert kept.len() == 2 && kept[0].amount.size == -1 && kept[1].amount.size == 30
 }

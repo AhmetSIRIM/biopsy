@@ -13,7 +13,7 @@ biopsy apk diff NewPipe_v0.29.1.apk NewPipe_v0.29.2.apk
 
 > ## APK size: +5.2 MB (11 MB → 16.2 MB, +47.6%)
 >
-> Largest change: **native libraries +4.6 MB**, above all `lib/*/libsqliteJni.so` (new).
+> Largest growth: **native libraries +4.6 MB**, above all `lib/*/libsqliteJni.so` (new). Download: +2.9 MB.
 >
 > | | Before | After | Change |
 > |---|--:|--:|--:|
@@ -49,7 +49,7 @@ blood build biopsy.main -o biopsy
 `biopsy --help` lists the commands with their options. These commands of apkanalyzer are not there
 yet: `apk features`, `apk compare`, `dex code` and `dex reference-tree`.
 
-`apk diff` puts classes whose names R8 shortened into one row, because every build names them anew.
+`apk diff` puts classes with very short names into one row, because R8 names them anew in every build.
 Give it the mapping files to see the real packages:
 
 ```sh

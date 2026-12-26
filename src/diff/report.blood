@@ -3,6 +3,7 @@ namespace biopsy.diff
 /// Longer lists end with the number of lines left out, since a comment has to stay readable.
 const MOST_LIBRARIES: u64 = 10
 const MOST_FILES: u64 = 10
+const MOST_PERMISSIONS: u64 = 20
 
 /// Longer names are cut in the middle, in bytes.
 const LONGEST_NAME: u64 = 160
@@ -21,6 +22,8 @@ pub fn report(before: Contents, after: Contents) -> str {
     let files = compare(before.files, after.files)
     let renamed = drop_renamed(mut files)
     if growth != 0 { add_reason(mut out, before, after, libraries, files) }
+    let code = compare(before.code, after.code)
+    if code.len() > 0 && libraries.len() == 0 { out.push("\nThe code changed, but not the size of any package.\n") }
     add_overview(mut out, before, after)
     add_parts(mut out, before, after)
     add_permissions(mut out, compare(before.permissions, after.permissions))
@@ -29,7 +32,7 @@ pub fn report(before: Contents, after: Contents) -> str {
     out
 }
 
-/// Names the part that explains most of the change, and what changed most in it.
+/// Says what users notice of the change, and names the part of the APK behind most of it.
 priv fn add_reason(mut out: str, before: Contents, after: Contents, libraries: [Change], files: [Change]) {
     let grew = after.file_size > before.file_size
     let main: u64 = 0
@@ -42,15 +45,22 @@ priv fn add_reason(mut out: str, before: Contents, after: Contents, libraries: [
         }
     }
     let change = after.parts[main] - before.parts[main]
-    out.push("\nLargest change: **${PARTS[main].lower()} ${signed_size(change)}**")
+    let what = if grew { "growth" } else { "saving" }
+    out.push("\nLargest $what: **${PARTS[main].lower()} ${signed_size(change)}**")
+    // Packages are measured before packing, so they are compared with each other.
+    let whole = change
+    if main == CODE {
+        whole = 0
+        for c in libraries { whole += c.size() }
+    }
     let candidates = if main == CODE { libraries } else { files }
     for c in candidates {
-        if (c.size() > 0) == grew && c.size() != 0 && (main == CODE || part_of(c.name) == main) {
-            out.push(", above all ${named(c)}")
-            break
-        }
+        if main != CODE && part_of(c.name) != main { continue }
+        // One that explains less than half of it is not the reason.
+        if (c.size() > 0) == grew && (whole > 0) == grew && c.size().abs() * 2 >= whole.abs() { out.push(", above all ${named(c)}") }
+        break
     }
-    out.push(".\n")
+    out.push(". Download: ${signed_size(after.download_size - before.download_size)}.\n")
 }
 
 priv fn add_overview(mut out: str, before: Contents, after: Contents) {
@@ -62,6 +72,7 @@ priv fn add_overview(mut out: str, before: Contents, after: Contents) {
     add_counts(mut out, "Methods defined", before.defined_methods, after.defined_methods)
     add_counts(mut out, "Method references", before.references, after.references)
     if before.dex_files != after.dex_files { add_counts(mut out, "Dex files", before.dex_files, after.dex_files) }
+    add_words(mut out, "Processors", names_of(before.processors), names_of(after.processors))
     add_words(mut out, "Min SDK", before.facts.min_sdk(), after.facts.min_sdk())
     add_words(mut out, "Target SDK", "${before.facts.target_sdk()}", "${after.facts.target_sdk()}")
     add_words(mut out, "Debuggable", "${before.facts.debuggable}", "${after.facts.debuggable}")
@@ -75,9 +86,18 @@ priv fn add_counts(mut out: str, name: str, before: i64, after: i64) {
     out.push("| $name | ${grouped(before)} | ${grouped(after)} | ${signed_count(after - before)} |\n")
 }
 
+priv fn names_of(items: [Item]) -> str {
+    let out = ""
+    for i in items {
+        if out.len() > 0 { out.push(", ") }
+        out.push(std.text.from_utf8_lossy(i.name))
+    }
+    if out.len() > 0 { out } else { "none" }
+}
+
 /// Adds a line only if the two values differ.
 priv fn add_words(mut out: str, name: str, before: str, after: str) {
-    if before != after { out.push("| $name | ${code(before)} | ${code(after)} | |\n") }
+    if before != after { out.push("| $name | ${cell(before)} | ${cell(after)} | |\n") }
 }
 
 priv fn add_parts(mut out: str, before: Contents, after: Contents) {
@@ -91,20 +111,33 @@ priv fn add_parts(mut out: str, before: Contents, after: Contents) {
 priv fn add_permissions(mut out: str, changes: [Change]) {
     if changes.len() == 0 { return }
     out.push("\n### Permissions\n\n")
-    for c in changes {
-        let what = if c.before.is_none() { "Added" } else { "Removed" }
-        out.push("- $what ${code(std.text.from_utf8_lossy(c.name))}\n")
+    for c in changes[..std.num.min(changes.len(), MOST_PERMISSIONS)] {
+        let name = code(std.text.from_utf8_lossy(c.name))
+        if c.before is .Some(old) && c.after is .Some(new) {
+            out.push("- Changed $name: ${range(new.size)}, was ${range(old.size)}\n")
+        } else if c.after is .Some(new) {
+            out.push("- Added $name${if new.size == -1 { "" } else { ", ${range(new.size)}" }}\n")
+        } else {
+            out.push("- Removed $name\n")
+        }
     }
+    if changes.len() > MOST_PERMISSIONS { out.push("- And ${grouped((changes.len() - MOST_PERMISSIONS).to_i64())} more\n") }
 }
+
+/// The versions of Android with a permission.
+priv fn range(max_sdk: i64) -> str { if max_sdk == -1 { "on all versions" } else { "up to API $max_sdk" } }
 
 priv fn add_libraries(mut out: str, changes: [Change]) {
     if changes.len() == 0 { return }
     out.push("\n### Code by package\n\nSizes are those in the dex files, before packing.\n\n")
     out.push("| Package | Size | Methods |\n|---|--:|--:|\n")
     for c in changes[..std.num.min(changes.len(), MOST_LIBRARIES)] {
-        out.push("| ${named(c)} | ${signed_size(c.size())} | ${signed_count(c.methods())} |\n")
+        out.push("| ${in_table(named(c))} | ${signed_size(c.size())} | ${signed_count(c.methods())} |\n")
     }
     add_rest(mut out, changes, MOST_LIBRARIES)
+    if changes[..std.num.min(changes.len(), MOST_LIBRARIES)].any({ c => c.name == SHORTENED }) {
+        out.push("\nWith the mapping files of both builds, `--old-mapping` and `--new-mapping` show the real names.\n")
+    }
 }
 
 priv fn add_files(mut out: str, changes: [Change], renamed: u64) {
@@ -115,7 +148,7 @@ priv fn add_files(mut out: str, changes: [Change], renamed: u64) {
         for c in changes[..std.num.min(changes.len(), MOST_FILES)] {
             let before = if c.before is .Some(a) { size(a.size) } else { "" }
             let after = if c.after is .Some(a) { size(a.size) } else { "" }
-            out.push("| ${named(c)} | $before | $after | ${signed_size(c.size())} |\n")
+            out.push("| ${in_table(named(c))} | $before | $after | ${signed_size(c.size())} |\n")
         }
         add_rest(mut out, changes, MOST_FILES)
     }
@@ -142,28 +175,47 @@ priv fn named(change: Change) -> str {
 
 priv fn version(facts: biopsy.manifest.Facts) -> str {
     let number = if facts.version_code is .Some(n) { " ($n)" } else { "" }
-    code("${facts.version_name ?? "unknown"}$number")
+    cell("${facts.version_name ?? "unknown"}$number")
 }
 
 /// Text from an APK as code, so that nothing in it acts as Markdown.
 fn code(text: str) -> str {
+    if text.len() == 0 { return "(empty)" }
     let safe: Vec<u8> = b"`"
     let given = std.bytes.of_str(text)
-    for i in 0..given.len() {
-        let byte = given[i]
-        if given.len() > LONGEST_NAME && i >= LONGEST_NAME / 2 && i < given.len() - LONGEST_NAME / 2 {
-            if i == LONGEST_NAME / 2 { safe.push_bytes(b"...") }
+    let i: u64 = 0
+    while i < given.len() {
+        if given.len() > LONGEST_NAME && i == LONGEST_NAME / 2 {
+            safe.push_bytes(b"...")
+            i = given.len() - LONGEST_NAME / 2
+        }
+        let hidden = hidden_len(given[i..])
+        if hidden > 0 {
+            safe.push('?')
+            i += hidden
             continue
         }
-        match byte {
-            '`' => safe.push('\''),
-            '|' => safe.push_bytes(b"\\|"),
-            _ => safe.push(if byte < 32 || byte == 127 { ' ' } else { byte }),
-        }
+        safe.push(match given[i] { '`' => '\'', byte => if byte < 32 || byte == 127 { ' ' } else { byte } })
+        i += 1
     }
     safe.push('`')
     std.text.from_utf8_lossy(safe)
 }
+
+/// The length of a character at the start that cannot be seen or turns the direction of the text, or 0.
+priv fn hidden_len(text: [u8]) -> u64 {
+    if text.len() >= 2 && text[0] == 0xC2 && text[1] < 0xA0 { return 2 }
+    if text.len() < 3 { return 0 }
+    let is_mark = text[0] == 0xE2 && text[1] == 0x80 && (text[2] >= 0x8B && text[2] <= 0x8F || text[2] >= 0xA8 && text[2] <= 0xAE)
+    let is_joiner = text[0] == 0xE2 && text[1] == 0x81 && text[2] >= 0xA0 && text[2] <= 0xAF
+    let is_byte_order = text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF
+    if is_mark || is_joiner || is_byte_order { 3 } else { 0 }
+}
+
+/// The same for the cell of a table, which a bar would end even inside code.
+priv fn cell(text: str) -> str { in_table(code(text)) }
+
+fn in_table(markdown: str) -> str { markdown.replace("|", "\\|") }
 
 /// A size such as `1.2 MB`.
 fn size(bytes: i64) -> str {

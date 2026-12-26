@@ -34,9 +34,16 @@ const DECIDING: [str; 7] = [
 /// The most text of names that is read. No real manifest comes near it.
 const LONGEST_NAMES: u64 = 16777216
 
-/// Collects permissions as they are printed, each line once.
+/// A permission that an app asks for, up to a version of Android if `max_sdk` is not -1.
+pub struct Permission {
+    pub name: str
+    pub max_sdk: i32
+}
+
+/// Collects permissions, each line once as it is printed.
 priv struct Requests {
     lines: Vec<str> = []
+    asked: Vec<Permission> = []
     seen: std.SecureMap<str, ()>
     deciding: Vec<str> = []
     storage_max_sdk: i32 = -1
@@ -51,12 +58,23 @@ priv fn Requests.add(mut requests: Requests, name: str, max_sdk: i32) {
     if requests.seen.contains(line) { return }
     requests.seen.insert(line.clone(), ())
     requests.lines.push(line)
+    requests.asked.push(Permission { name: name.clone(), max_sdk })
 }
 
 priv fn no_root() -> biopsy.Failure { damaged("the manifest has no root element") }
 
-/// Lists the permissions a manifest asks for in the order of its binary XML, implied ones last.
+/// Lists the permissions as apkanalyzer does.
 pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    read_requests(data, false)?.lines
+}
+
+/// Lists all permissions, also those that are only for Android 6 and later, which apkanalyzer leaves out.
+pub fn read_all_permissions(data: [u8]) -> Vec<Permission> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    read_requests(data, true)?.asked
+}
+
+/// Reads the permissions in the order of the binary XML, implied ones last.
+priv fn read_requests(data: [u8], with_newer: bool) -> Requests needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
     let requests = Requests { seen: std.SecureMap.new()? }
     let budget = TextBudget { left: LONGEST_NAMES }
     let whole = read_chunk(data, 0)?
@@ -87,7 +105,8 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
                 let tag = string_at(mut budget, data, document.pool, element.name)?
                 if depth == 1 && tag != "manifest" { fail damaged("the manifest does not start with <manifest>") }
                 if depth == 2 && tag == "uses-sdk" { sdk = .Some(element) }
-                if depth == 2 && tag == "uses-permission" {
+                let is_newer = tag == "uses-permission-sdk-23" || tag == "uses-permission-sdk-m"
+                if depth == 2 && (tag == "uses-permission" || (with_newer && is_newer)) {
                     let name = text_attribute(mut budget, data, document.pool, ids, element, ID_NAME)?
                     if name == "" { fail damaged("a permission has no name") }
                     requests.add(name, number_attribute(data, ids, element, ID_MAX_SDK)? ?? -1)
@@ -100,7 +119,7 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
     // Only the last `uses-sdk` counts.
     let target = if sdk is .Some(element) { read_target(mut budget, data, document.pool, ids, element)? } else { 0 }
     requests.add_implied(target)
-    requests.lines
+    requests
 }
 
 /// Finds an attribute by its number.
