@@ -181,6 +181,18 @@ test "old apps have permissions that they do not ask for" {
     }
 }
 
+test "only the last sdk element counts" {
+    provide { std.sys.Host } {
+        let camera = TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }
+        let new = test_start(4, [TestAttribute { name: 1, kind: INT_DECIMAL, data: 21 }])
+        let wrong = test_start(4, [TestAttribute { name: 1, kind: REFERENCE, data: 21 }])
+        let old = [test_start(3, []), new.clone(), test_end(4), test_start(4, []), test_end(4), test_end(3)]
+        assert read_permissions(test_document(true, old))? == [WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+        let recent = [test_start(3, []), wrong, test_end(4), new, test_end(4), test_start(5, [camera]), test_end(5), test_end(3)]
+        assert read_permissions(test_document(true, recent))? == ["android.permission.CAMERA"]
+    }
+}
+
 test "permissions end at an element that claims attributes of others" {
     provide { std.sys.Host } {
         let camera = test_start(5, [TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }])

@@ -61,7 +61,7 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
     if whole.kind != XML { fail damaged("the manifest is not binary XML") }
     let document = read_document(data, whole)?
     let ids = AttributeIds {}
-    let target: i32 = 0
+    let sdk: Option<Element> = .None
     let depth: i64 = 0
     let at = document.nodes_at
     while at < document.end {
@@ -78,7 +78,7 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
                 let element = read_element(data, node)?
                 let tag = string_at(mut budget, data, document.pool, element.name)?
                 if depth == 1 && tag != "manifest" { fail damaged("the manifest does not start with <manifest>") }
-                if depth == 2 && tag == "uses-sdk" { target = read_target(mut budget, data, document.pool, ids, element, target)? }
+                if depth == 2 && tag == "uses-sdk" { sdk = .Some(element) }
                 if depth == 2 && tag == "uses-permission" {
                     let name = text_attribute(mut budget, data, document.pool, ids, element, ID_NAME)?
                     if name == "" { fail damaged("a permission has no name") }
@@ -88,6 +88,8 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
             _ => (),
         }
     }
+    // Only the last `uses-sdk` counts.
+    let target = if sdk is .Some(element) { read_target(mut budget, data, document.pool, ids, element)? } else { 0 }
     requests.add_implied(target)
     requests.lines
 }
@@ -115,8 +117,8 @@ priv fn number_attribute(data: [u8], ids: AttributeIds, element: Element, id: u3
 }
 
 /// The version that decides about implied permissions. Code names count unreleased, except for the first one that had its own rules.
-priv fn read_target(mut budget: TextBudget, data: [u8], pool: StringPool, ids: AttributeIds, element: Element, before: i32) -> i32 fails { biopsy.Failure } {
-    let target = before
+priv fn read_target(mut budget: TextBudget, data: [u8], pool: StringPool, ids: AttributeIds, element: Element) -> i32 fails { biopsy.Failure } {
+    let target: i32 = 0
     if number_attribute(data, ids, element, ID_MIN_SDK)? is .Some(min) {
         if min != -1 { target = min }
     } else if text_attribute(mut budget, data, pool, ids, element, ID_MIN_SDK)? == "Donut" {
