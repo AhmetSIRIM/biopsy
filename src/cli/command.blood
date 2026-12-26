@@ -17,6 +17,7 @@ pub struct Command {
 
 pub fn commands() -> Vec<Command> {
     [
+        Command { subject: "apk", verb: "summary", help: "Prints the application id, the version code and the version name." }
         Command { subject: "apk", verb: "file-size", help: "Prints the file size of the APK." }
         Command { subject: "apk", verb: "download-size", help: "Prints an estimate of the download size of the APK." }
         Command {
@@ -35,6 +36,14 @@ pub fn commands() -> Vec<Command> {
             help: "Prints the content of a file in the APK."
             switches: [Switch { name: "file", takes_value: true, help: "File path within the APK." }]
         }
+        Command { subject: "manifest", verb: "print", help: "Prints the manifest as XML." }
+        Command { subject: "manifest", verb: "application-id", help: "Prints the application id." }
+        Command { subject: "manifest", verb: "version-name", help: "Prints the version name." }
+        Command { subject: "manifest", verb: "version-code", help: "Prints the version code." }
+        Command { subject: "manifest", verb: "min-sdk", help: "Prints the lowest Android version the app runs on." }
+        Command { subject: "manifest", verb: "target-sdk", help: "Prints the Android version the app is made for." }
+        Command { subject: "manifest", verb: "permissions", help: "Prints the permissions the app asks for." }
+        Command { subject: "manifest", verb: "debuggable", help: "Prints if the app is debuggable." }
     ]
 }
 
@@ -159,12 +168,12 @@ pub fn usage() -> str {
     let out = "Usage: biopsy [--human-readable] <subject> <verb> [options] <apk>\n\nCommands:\n"
     let all = commands()
     for c in all {
-        out.push("  ${padded("${c.subject} ${c.verb}", 22)}${c.help}\n")
-        for s in c.switches { out.push("    ${padded(switch_label(s), 20)}${s.help}\n") }
+        out.push("  ${padded("${c.subject} ${c.verb}", 26)}${c.help}\n")
+        for s in c.switches { out.push("    ${padded(switch_label(s), 24)}${s.help}\n") }
     }
     out.push("\nGlobal options, given before the subject:\n")
-    out.push("    ${padded("--human-readable", 20)}Print sizes in human readable format.\n")
-    out.push("    ${padded("--version", 20)}Print the version.\n")
+    out.push("    ${padded("--human-readable", 24)}Print sizes in human readable format.\n")
+    out.push("    ${padded("--version", 24)}Print the version.\n")
     out
 }
 

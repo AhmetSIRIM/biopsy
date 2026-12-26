@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk file-size`, `apk download-size`, `files list` and `files cat`. `biopsy --help` lists them
-with their options.
+So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat` and every
+`manifest` command. `biopsy --help` lists them with their options.
 
 ## The same output
 
@@ -48,8 +48,18 @@ Different on purpose:
 - An APK that Java refuses, for example for its file names or for bytes around it, may still be
   read. The same goes for an archive inside it, which apkanalyzer then shows with an error line. The
   sizes of such files can differ.
-- With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
-  language.
+- The decimal sign is always a point, in sizes and in XML. apkanalyzer uses the one of your language.
+- In XML a decimal number above 10^19 can, in rare cases, end in another digit, because Java's own
+  arithmetic overflows there.
+- `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
+  as one whose version code is a reference.
+- Damage in a part that a command does not need is not noticed, and permission names are printed
+  with odd characters such as NUL.
+- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
+  a manifest with elements inside elements over more than 4096 levels, and more than 16 MiB of names
+  behind `manifest permissions`.
+- For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
+  as a second prefix for the same address.
 
 ## License
 

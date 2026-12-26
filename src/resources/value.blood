@@ -1,0 +1,200 @@
+namespace biopsy.resources
+
+const NULL: u8 = 0x00
+const REFERENCE: u8 = 0x01
+const ATTRIBUTE: u8 = 0x02
+const STRING: u8 = 0x03
+const FLOAT: u8 = 0x04
+const DIMENSION: u8 = 0x05
+const FRACTION: u8 = 0x06
+const DYNAMIC_REFERENCE: u8 = 0x07
+const DYNAMIC_ATTRIBUTE: u8 = 0x08
+const INT_DECIMAL: u8 = 0x10
+const INT_HEX: u8 = 0x11
+const BOOLEAN: u8 = 0x12
+const COLOR_ARGB8: u8 = 0x1c
+const COLOR_RGB8: u8 = 0x1d
+const COLOR_ARGB4: u8 = 0x1e
+const COLOR_RGB4: u8 = 0x1f
+
+const VALUE_SIZE: u64 = 8
+
+const DIMENSION_UNITS: [str; 6] = ["px", "dp", "sp", "pt", "in", "mm"]
+const FRACTION_UNITS: [str; 2] = ["%", "%p"]
+
+/// A typed value of an attribute or a resource.
+@derive(Copy)
+struct Value {
+    kind: u8
+    data: u32
+}
+
+priv fn read_value(data: [u8], at: u64) -> Value fails { biopsy.Failure } {
+    Value { kind: u8_at(data, at + 3)?, data: u32_at(data, at + 4)? }
+}
+
+/// Appends a value as apkanalyzer prints it. References stay numbers.
+priv fn push_value(mut out: std.bytes.Bytes, data: [u8], pool: StringPool, value: Value) fails { biopsy.Failure } {
+    let bits = value.data
+    match value.kind {
+        NULL => out.push_str(if bits == 1 { "@empty" } else { "@null" }),
+        REFERENCE | DYNAMIC_REFERENCE => {
+            if bits == 0 { out.push_str("@null") } else { push_hex(mut out, "@ref/0x", bits, 0, .Lower) }
+        }
+        ATTRIBUTE | DYNAMIC_ATTRIBUTE => push_hex(mut out, "?ref/0x", bits, 0, .Lower),
+        STRING => {
+            if bits < pool.count || bits.to_i32() < 0 {
+                push_string(mut out, data, pool, bits)?
+            } else {
+                push_hex(mut out, "@string/0x", bits, 0, .Lower)
+            }
+        }
+        FLOAT => push_float(mut out, std.f32.from_bits(bits)),
+        DIMENSION => {
+            push_float(mut out, complex(bits))
+            push_unit_name(mut out, DIMENSION_UNITS, bits)
+        }
+        FRACTION => {
+            push_float(mut out, complex(bits) * 100.0)
+            push_unit_name(mut out, FRACTION_UNITS, bits)
+        }
+        INT_DECIMAL => out.push_i64(bits.to_i32().to_i64()),
+        INT_HEX => push_hex(mut out, "0x", bits, 0, .Lower),
+        BOOLEAN => out.push_str(if bits != 0 { "true" } else { "false" }),
+        COLOR_ARGB8 => push_hex(mut out, "#", bits, 8, .Upper),
+        COLOR_RGB8 => push_hex(mut out, "#", bits & 0xffffff, 6, .Upper),
+        COLOR_ARGB4 => push_hex(mut out, "#", ((bits >> 12) & 0xf000) | short_rgb(bits), 4, .Upper),
+        COLOR_RGB4 => push_hex(mut out, "#", short_rgb(bits), 3, .Upper),
+        _ => { fail damaged("a value has the unknown type ${value.kind}") }
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, prefix: str, bits: u32, width: u64, case: std.enc.Case) {
+    out.push_str(prefix)
+    out.push_hex(bits.to_u64(), width, case)
+}
+
+/// Keeps one digit of red, green and blue.
+priv fn short_rgb(bits: u32) -> u32 { ((bits >> 8) & 0xf00) | ((bits >> 4) & 0xf0) | (bits & 0xf) }
+
+/// The number in a dimension or fraction: 24 bits, and in two more bits where the point is.
+/// apkanalyzer drops the sign.
+priv fn complex(bits: u32) -> f32 {
+    let scale: f32 = match (bits >> 4) & 3 {
+        0 => 1.0,
+        1 => 0.0078125,
+        2 => 0.000030517578125,
+        _ => 0.00000011920928955078125,
+    }
+    (bits >> 8).to_f32() * scale
+}
+
+priv fn push_unit_name(mut out: std.bytes.Bytes, names: [str], bits: u32) {
+    let unit = (bits & 15).to_u64()
+    out.push_str(if unit < names.len() { names[unit] } else { "???" })
+}
+
+/// From here on Java prints only some digits of a number and then zeros.
+const EXACT_BELOW: f64 = 9007199254740992.0
+
+/// Appends a number with up to six digits after the point, as Java's `DecimalFormat` rounds it.
+priv fn push_float(mut out: std.bytes.Bytes, number: f32) {
+    if number.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if number.is_infinite() {
+        out.push_str(if number < 0.0 { "-∞" } else { "∞" })
+        return
+    }
+    let size = number.to_f64().abs()
+    if size >= EXACT_BELOW {
+        if number < 0.0 { out.push_byte('-') }
+        push_large(mut out, size)
+        return
+    }
+    let text = ""
+    text.push_f64_ties_even(number.to_f64(), 6)
+    out.push_str(text)
+    while out.view_of()[out.len() - 1] == '0' { out.truncate(out.len() - 1) }
+    if out.view_of()[out.len() - 1] == '.' { out.truncate(out.len() - 1) }
+}
+
+/// Appends a large number with the digits that Java's `DecimalFormat` picks. They are not always
+/// the shortest ones: powers of two get more digits than they need.
+priv fn push_large(mut out: std.bytes.Bytes, size: f64) {
+    let bits = std.f64.to_bits(size)
+    let power = (bits >> 52) - 1023
+    if power <= 62 {
+        // Below this size Java drops a fixed number of digits.
+        let whole = size.to_u64()
+        let step: u64 = 1
+        while power > 53 && step * 10 <= (1u64 << (power - 54)) { step *= 10 }
+        out.push_u64(if step == 1 { whole } else { (whole / step + (if whole % step >= step / 2 { 1 } else { 0 })) * step })
+        return
+    }
+    // Half the distance to the next number, and to the one below for a power of two.
+    let is_power = (bits & 0xfffffffffffff) == 0
+    let margin = whole_digits(std.f64.from_bits((power + 1023 - (if is_power { 54 } else { 53 })) << 52))
+    let digits = whole_digits(size)
+    for kept in 1..digits.len() {
+        let rest = digits[kept..]
+        let near_below = is_less(rest, margin)
+        let near_above = is_less(gap(rest), margin)
+        if !near_below && !near_above { continue }
+        let half = compare_half(rest)
+        let up = near_above && (!near_below || half == .Greater || (half == .Equal && digits[kept - 1] % 2 == 1))
+        push_rounded(mut out, digits[0..kept], up)
+        for _ in kept..digits.len() { out.push_byte('0') }
+        return
+    }
+    out.push_bytes(digits)
+}
+
+priv fn whole_digits(size: f64) -> Vec<u8> {
+    let text = ""
+    text.push_f64_ties_even(size, 0)
+    std.bytes.of_str(text)
+}
+
+/// Compares two numbers written in digits, which may begin with zeros.
+priv fn is_less(a: [u8], b: [u8]) -> bool {
+    let left = without_zeros(a)
+    let right = without_zeros(b)
+    left.len() < right.len() || (left.len() == right.len() && std.bytes.cmp(left, right) == .Less)
+}
+
+priv fn without_zeros(digits: [u8]) -> [u8] {
+    let from: u64 = 0
+    while from < digits.len() && digits[from] == '0' { from += 1 }
+    digits[from..]
+}
+
+/// What is missing from `rest` to the next power of ten.
+priv fn gap(rest: [u8]) -> Vec<u8> {
+    let nines = [('0' + ('9' - d)) for d in rest]
+    let sum = std.bytes.Bytes.new()
+    push_rounded(mut sum, nines, true)
+    sum.into_vec()
+}
+
+/// Compares `rest` with half of the next power of ten.
+priv fn compare_half(rest: [u8]) -> std.Ordering {
+    if rest[0] != '5' { return if rest[0] < '5' { .Less } else { .Greater } }
+    if without_zeros(rest[1..]).len() == 0 { .Equal } else { .Greater }
+}
+
+/// Appends digits, or the number after them if `up` is set.
+priv fn push_rounded(mut out: std.bytes.Bytes, digits: [u8], up: bool) {
+    let nines = digits.len()
+    while up && nines > 0 && digits[nines - 1] == '9' { nines -= 1 }
+    if !up {
+        out.push_bytes(digits)
+        return
+    }
+    if nines == 0 { out.push_byte('1') } else {
+        out.push_bytes(digits[0..nines - 1])
+        out.push_byte(digits[nines - 1] + 1)
+    }
+    for _ in nines..digits.len() { out.push_byte('0') }
+}

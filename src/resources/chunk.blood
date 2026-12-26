@@ -1,0 +1,57 @@
+namespace biopsy.resources
+
+// Android stores resource tables and XML as nested chunks: a kind, the size of the header, the
+// size of the whole chunk, then the content. All numbers are little endian.
+const STRING_POOL: u16 = 0x0001
+const TABLE: u16 = 0x0002
+const XML: u16 = 0x0003
+const NAMESPACE_START: u16 = 0x0100
+const ELEMENT_START: u16 = 0x0102
+const ELEMENT_END: u16 = 0x0103
+const TEXT: u16 = 0x0104
+const RESOURCE_IDS: u16 = 0x0180
+
+/// The index that stands for "no string".
+const NO_STRING: u32 = 0xffffffff
+
+@derive(Copy)
+struct Chunk {
+    kind: u16
+    at: u64
+    header: u64
+    len: u64
+}
+
+pub fn Chunk.end(chunk: Chunk) -> u64 { chunk.at + chunk.len }
+
+priv fn damaged(what: str) -> biopsy.Failure { biopsy.Failure { message: "the resources are damaged: $what" } }
+
+priv fn u8_at(data: [u8], at: u64) -> u8 fails { biopsy.Failure } {
+    if at >= data.len() { fail damaged("they end too early") }
+    data[at]
+}
+
+priv fn u16_at(data: [u8], at: u64) -> u16 fails { biopsy.Failure } {
+    if data.len() < 2 || at > data.len() - 2 { fail damaged("they end too early") }
+    data[at].to_u16() | (data[at + 1].to_u16() << 8)
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 fails { biopsy.Failure } {
+    if data.len() < 4 || at > data.len() - 4 { fail damaged("they end too early") }
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+priv fn is_known(kind: u16) -> bool {
+    kind <= XML || (kind >= NAMESPACE_START && kind <= TEXT) || kind == RESOURCE_IDS || (kind >= 0x0200 && kind <= 0x0209)
+}
+
+/// Reads the head of the chunk at `at`. The chunk lies inside `data`, but maybe not inside its parent.
+priv fn read_chunk(data: [u8], at: u64) -> Chunk fails { biopsy.Failure } {
+    let kind = u16_at(data, at)?
+    let header = u16_at(data, at + 2)?.to_u64()
+    let len = u32_at(data, at + 4)?.to_u64()
+    if !is_known(kind) { fail damaged("a part has the unknown type $kind") }
+    if header < 8 || header > len { fail damaged("a part has a wrong size") }
+    if len > data.len() - at { fail damaged("they end too early") }
+    Chunk { kind, at, header, len }
+}

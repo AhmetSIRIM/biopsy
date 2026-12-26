@@ -8,7 +8,16 @@ files cat --file AndroidManifest.xml
 files cat --file /res/../resources.arsc
 files cat --file classes.dex
 files cat --file no/such/file
+apk summary
 apk file-size
 --human-readable apk file-size
 apk download-size
 --human-readable apk download-size
+manifest print
+manifest application-id
+manifest version-name
+manifest version-code
+manifest min-sdk
+manifest target-sdk
+manifest permissions
+manifest debuggable
