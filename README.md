@@ -38,6 +38,8 @@ Different on purpose:
 - A missing file is an error for `apk file-size`. apkanalyzer prints `-1` and ends with 0.
 - An APK with encrypted entries or unknown packing methods can still be listed.
 - An entry that cannot be unpacked does not stop the `dex` commands, unless it is called `.dex`.
+- If a ProGuard folder has several files of one kind without the usual names, biopsy takes the first
+  by name. apkanalyzer takes the one that the file system lists first.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 

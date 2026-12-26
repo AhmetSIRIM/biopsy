@@ -14,6 +14,16 @@ pub fn span_between(at: u64, end: u64) -> Span { Span { at: at.to_u32(), len: (e
 @inline
 pub fn Span.of(span: Span, text: [u8]) -> [u8] { text[span.at.to_u64()..span.at.to_u64() + span.len.to_u64()] }
 
+/// How a class or member came into a [Listing].
+@derive(Copy, Eq)
+pub enum Presence {
+    /// The code uses it, but its definition is not in the same dex file.
+    Used
+    Declared
+    /// ProGuard or R8 took it out.
+    Removed
+}
+
 /// A field or method as `dex packages` shows it.
 @derive(Copy)
 struct ListedMember {
@@ -21,7 +31,8 @@ struct ListedMember {
     hash: u64
     size: u32
     is_method: bool
-    defined: bool
+    presence: Presence
+    seed: bool = false
 }
 
 /// A class with members that belong together in the list of the dex file: those it declares, or
@@ -29,7 +40,8 @@ struct ListedMember {
 @derive(Copy)
 struct ListedClass {
     name: Span
-    defined: bool
+    presence: Presence
+    seed: bool = false
     size: u64
     first_member: u64
     end_member: u64
@@ -47,25 +59,36 @@ pub struct Listing {
 priv fn longest_text(file: File) -> u64 { std.num.min(16777216 + file.data.len() * 8, 4294967295) }
 
 struct Lister {
-    key: std.crypto.SipKey
     effort: Effort
     listing: Listing
     longest_text: u64
     /// The names of the types, and for each list of parameters its text with brackets.
     types: Vec<Span>
     protos: Vec<ProtoText>
+    /// For each type the number of its class in the mapping file, if there is such a file.
+    mapped: Vec<u32>
+    /// The name of the member at hand.
+    name: std.bytes.Bytes
 }
 
 @derive(Copy)
 struct ProtoText {
     return_type: u64
     parameters: Span
+    /// From [Mapping.types_hash], if there is a mapping file.
+    hash: u64
 }
 
-/// Lists one dex file. The hashes of the names are made with `key`.
-pub fn File.list(file: File, key: std.crypto.SipKey) -> Listing fails { biopsy.Failure } {
+/// The dex file that is read, and what is known about it from elsewhere.
+@derive(Copy)
+struct Source {
+    file: view File
+    proguard: view Proguard
+}
+
+/// Lists one dex file, with the names from before ProGuard or R8 if they are known.
+pub fn File.list(file: File, proguard: Proguard) -> Listing fails { biopsy.Failure } {
     let lister = Lister {
-        key
         effort: Effort.for_file(file)
         listing: Listing {
             text: std.bytes.Bytes.with_capacity(file.data.len())
@@ -75,10 +98,13 @@ pub fn File.list(file: File, key: std.crypto.SipKey) -> Listing fails { biopsy.F
         longest_text: longest_text(file)
         types: Vec.with_capacity(file.types.count)
         protos: Vec.with_capacity(file.protos.count)
+        mapped: []
+        name: std.bytes.Bytes.new()
     }
-    lister.name_types(file)?
-    lister.name_protos(file)?
-    lister.add_all(file)?
+    let source = Source { file, proguard }
+    lister.name_types(source)?
+    lister.name_protos(source)?
+    lister.add_all(source)?
     lister.listing
 }
 
@@ -128,12 +154,30 @@ priv fn push_type_name(mut text: std.bytes.Bytes, descriptor: [u8]) fails { biop
     for _ in 0..depth { text.push_str("[]") }
 }
 
-priv fn Lister.name_types(mut lister: Lister, file: File) fails { biopsy.Failure } {
-    for i in 0..file.types.count {
+priv fn Lister.name_types(mut lister: Lister, source: Source) fails { biopsy.Failure } {
+    for i in 0..source.file.types.count {
         let start = lister.listing.text.len()
-        push_type_name(mut lister.listing.text, file.type_descriptor(i)?)?
+        push_type_name(mut lister.listing.text, source.file.type_descriptor(i)?)?
+        if source.proguard.mapping is .Some(mapping) { lister.map_type(mapping, start) }
         lister.types.push(lister.span_from(start)?)
     }
+}
+
+/// Gives the type whose name was appended to the text at `start` its name from before.
+priv fn Lister.map_type(mut lister: Lister, mapping: Mapping, start: u64) {
+    let end = lister.listing.text.len()
+    let dimensions: u64 = 0
+    while end >= start + 2 && std.slice.eq(lister.listing.text.view_range(end - 2, end), b"[]") {
+        end -= 2
+        dimensions += 1
+    }
+    if mapping.class_name(lister.listing.text.view_range(start, end)) is .Some(clear) {
+        lister.listing.text.truncate(start)
+        lister.listing.text.push_bytes(clear.of(mapping.text))
+        for _ in 0..dimensions { lister.listing.text.push_str("[]") }
+    }
+    let name = lister.listing.text.view_range(start, lister.listing.text.len())
+    lister.mapped.push(mapping.class_number(name))
 }
 
 priv fn Lister.type_name(lister: Lister, index: u64) -> Span fails { biopsy.Failure } {
@@ -141,9 +185,9 @@ priv fn Lister.type_name(lister: Lister, index: u64) -> Span fails { biopsy.Fail
     lister.types[index]
 }
 
-priv fn Lister.name_protos(mut lister: Lister, file: File) fails { biopsy.Failure } {
-    for i in 0..file.protos.count {
-        let proto = file.proto(i)?
+priv fn Lister.name_protos(mut lister: Lister, source: Source) fails { biopsy.Failure } {
+    for i in 0..source.file.protos.count {
+        let proto = source.file.proto(i)?
         let start = lister.listing.text.len()
         lister.listing.text.push_byte('(')
         let at: u64 = 0
@@ -156,59 +200,107 @@ priv fn Lister.name_protos(mut lister: Lister, file: File) fails { biopsy.Failur
         }
         lister.listing.text.push_byte(')')
         let parameters = lister.span_from(start)?
-        lister.protos.push(ProtoText { return_type: proto.return_type, parameters })
+        let hash: u64 = 0
+        if source.proguard.mapping is .Some(mapping) {
+            let return_type = lister.type_name(proto.return_type)?
+            hash = mapping.types_hash(parameters.of(lister.listing.text), return_type.of(lister.listing.text))
+        }
+        lister.protos.push(ProtoText { return_type: proto.return_type, parameters, hash })
     }
 }
 
-/// Adds a member whose name was appended to the text at `start`.
+/// Adds a member of `class` whose text was appended at `start`.
 priv fn Lister.push_member(
     mut lister: Lister,
+    source: Source,
+    class: u64,
     start: u64,
     is_method: bool,
-    defined: bool,
+    presence: Presence,
     size: u64,
 ) fails { biopsy.Failure } {
     let name = lister.span_from(start)?
-    let hash = lister.key.hash13(name.of(lister.listing.text))
-    lister.listing.members.push(ListedMember { name, hash, size: size.to_u32(), is_method, defined })
+    let hash = source.proguard.key.hash13(name.of(lister.listing.text))
+    let seed = match source.proguard.seeds { .Some(s) => lister.is_seed(s, class, name, is_method)?, .None => false }
+    lister.listing.members.push(ListedMember { name, hash, size: size.to_u32(), is_method, presence, seed })
+}
+
+/// Says if the member at hand is in the seeds file. There a constructor has the name of its class.
+priv fn Lister.is_seed(
+    mut lister: Lister,
+    seeds: Seeds,
+    class: u64,
+    name: Span,
+    is_method: bool,
+) -> bool fails { biopsy.Failure } {
+    let class_name = lister.type_name(class)?.of(lister.listing.text)
+    if !is_method { return seeds.has(.Field, class_name, lister.name) }
+    if std.slice.eq(lister.name, b"<init>") {
+        lister.name.clear()
+        let dot = std.bytes.rfind_byte(class_name, '.')
+        lister.name.push_bytes(match dot { .Some(at) => class_name[at + 1..], .None => class_name })
+    }
+    let text = name.of(lister.listing.text)
+    let parameters = std.bytes.rfind_byte(text, '(') ?? text.len()
+    lister.name.push_bytes(text[parameters..])
+    seeds.has(.Method, class_name, lister.name)
 }
 
 priv fn Lister.add_field(
     mut lister: Lister,
-    file: File,
+    source: Source,
     index: u64,
-    defined: bool,
+    presence: Presence,
     size: u64,
 ) fails { biopsy.Failure } {
-    let field = file.field(index)?
+    let field = source.file.field(index)?
     let value_type = lister.type_name(field.value_type)?
+    lister.name.clear()
+    push_text(mut lister.name, source.file.string(field.name)?)
+    if source.proguard.mapping is .Some(mapping) && field.class < lister.mapped.len() {
+        if mapping.field_name(lister.mapped[field.class], lister.name) is .Some(clear) {
+            lister.name.clear()
+            lister.name.push_bytes(clear.of(mapping.text))
+        }
+    }
     let start = lister.listing.text.len()
     lister.push_span(value_type)
     lister.listing.text.push_byte(' ')
-    push_text(mut lister.listing.text, file.string(field.name)?)
-    lister.push_member(start, false, defined, size)?
+    lister.listing.text.push_bytes(lister.name)
+    lister.push_member(source, field.class, start, false, presence, size)?
 }
 
 priv fn Lister.add_method(
     mut lister: Lister,
-    file: File,
+    source: Source,
     index: u64,
-    defined: bool,
+    presence: Presence,
     size: u64,
 ) fails { biopsy.Failure } {
-    let method = file.method(index)?
+    let method = source.file.method(index)?
     if method.proto >= lister.protos.len() { fail damaged("it points to a method type that does not exist") }
     let proto = lister.protos[method.proto]
     let return_type = lister.type_name(proto.return_type)?
+    let result = return_type.of(lister.listing.text)
+    lister.name.clear()
+    push_text(mut lister.name, source.file.string(method.name)?)
+    if source.proguard.mapping is .Some(mapping) && method.class < lister.mapped.len() {
+        let parameters = proto.parameters.of(lister.listing.text)
+        let class = lister.mapped[method.class]
+        if mapping.method_name(class, lister.name, parameters, result, proto.hash) is .Some(clear) {
+            lister.name.clear()
+            lister.name.push_bytes(clear.of(mapping.text))
+        }
+    }
+    let shows_result = !is_constructor(lister.name, result)
     let start = lister.listing.text.len()
-    let name = file.string(method.name)?
-    if !is_constructor(name, return_type.of(lister.listing.text)) {
+    if shows_result {
         lister.push_span(return_type)
         lister.listing.text.push_byte(' ')
     }
-    push_text(mut lister.listing.text, name)
+    lister.listing.text.push_bytes(lister.name)
     lister.push_span(proto.parameters)
-    lister.push_member(start, true, defined, size)?
+    lister.push_member(source, method.class, start, true, presence, size)?
 }
 
 /// Constructors and static initializers are shown without a return type.
@@ -216,47 +308,55 @@ priv fn is_constructor(name: [u8], return_type: [u8]) -> bool {
     (name.starts_with(b"<init>") || name.starts_with(b"<clinit>")) && std.slice.eq(return_type, b"void")
 }
 
-priv fn Lister.add_all(mut lister: Lister, file: File) fails { biopsy.Failure } {
-    let declared_fields: Vec<bool> = Vec.filled(file.fields.count, false)
-    let declared_methods: Vec<bool> = Vec.filled(file.methods.count, false)
-    for i in 0..file.classes.count {
-        let class = file.class(i)?
-        lister.add_class(file, class, mut declared_fields, mut declared_methods)?
+priv fn Lister.add_all(mut lister: Lister, source: Source) fails { biopsy.Failure } {
+    let declared_fields: Vec<bool> = Vec.filled(source.file.fields.count, false)
+    let declared_methods: Vec<bool> = Vec.filled(source.file.methods.count, false)
+    for i in 0..source.file.classes.count {
+        let class = source.file.class(i)?
+        lister.add_class(source, class, mut declared_fields, mut declared_methods)?
     }
-    let method_classes: Vec<u32> = Vec.with_capacity(file.methods.count)
-    for i in 0..file.methods.count { method_classes.push(file.method(i)?.class.to_u32()) }
-    lister.add_references(file, method_classes, declared_methods, true)?
-    let field_classes: Vec<u32> = Vec.with_capacity(file.fields.count)
-    for i in 0..file.fields.count { field_classes.push(file.field(i)?.class.to_u32()) }
-    lister.add_references(file, field_classes, declared_fields, false)?
+    let method_classes: Vec<u32> = Vec.with_capacity(source.file.methods.count)
+    for i in 0..source.file.methods.count { method_classes.push(source.file.method(i)?.class.to_u32()) }
+    lister.add_references(source, method_classes, declared_methods, true)?
+    let field_classes: Vec<u32> = Vec.with_capacity(source.file.fields.count)
+    for i in 0..source.file.fields.count { field_classes.push(source.file.field(i)?.class.to_u32()) }
+    lister.add_references(source, field_classes, declared_fields, false)?
 }
 
 /// Adds a class with the methods and fields it declares, methods first.
 priv fn Lister.add_class(
     mut lister: Lister,
-    file: File,
+    source: Source,
     class: ClassDef,
     mut declared_fields: Vec<bool>,
     mut declared_methods: Vec<bool>,
 ) fails { biopsy.Failure } {
     let name = lister.type_name(class.class)?
-    let size = file.class_frame_size(class)?
+    let size = source.file.class_frame_size(class)?
     let first_member = lister.listing.members.len()
     if class.members_at != ABSENT {
-        let c = file.cursor(class.members_at)?
+        let c = source.file.cursor(class.members_at)?
         let counts = c.member_counts()?
         let field_count = counts.static_fields + counts.instance_fields
         let last = first_member + field_count + counts.direct_methods + counts.virtual_methods
-        if last > file.fields.count + file.methods.count { fail damaged("it declares a member more than once") }
+        let known = source.file.fields.count + source.file.methods.count
+        if last > known { fail damaged("it declares a member more than once") }
         let fields = c
         for _ in 0..field_count { let _ = c.field(0)? }
-        size += lister.add_declared_methods(file, mut c, class, counts.direct_methods, mut declared_methods)?
-        size += lister.add_declared_methods(file, mut c, class, counts.virtual_methods, mut declared_methods)?
-        let values = file.static_values(class)?
-        size += lister.add_declared_fields(file, mut fields, class, counts.static_fields, values, mut declared_fields)?
+        size += lister.add_declared_methods(source, mut c, class, counts.direct_methods, mut declared_methods)?
+        size += lister.add_declared_methods(source, mut c, class, counts.virtual_methods, mut declared_methods)?
+        let values = source.file.static_values(class)?
+        size += lister.add_declared_fields(
+            source,
+            mut fields,
+            class,
+            counts.static_fields,
+            values,
+            mut declared_fields,
+        )?
         let no_values = StaticValues { cursor: c, left: 0 }
         size += lister.add_declared_fields(
-            file,
+            source,
             mut fields,
             class,
             counts.instance_fields,
@@ -265,13 +365,18 @@ priv fn Lister.add_class(
         )?
     }
     let end_member = lister.listing.members.len()
-    lister.listing.classes.push(ListedClass { name, defined: true, size, first_member, end_member })
+    let seed = lister.is_seed_class(source, name)
+    lister.listing.classes.push(ListedClass { name, presence: .Declared, seed, size, first_member, end_member })
+}
+
+priv fn Lister.is_seed_class(lister: Lister, source: Source, name: Span) -> bool {
+    match source.proguard.seeds { .Some(seeds) => seeds.has(.Class, name.of(lister.listing.text), []), .None => false }
 }
 
 /// Adds the next `count` methods and returns their size.
 priv fn Lister.add_declared_methods(
     mut lister: Lister,
-    file: File,
+    source: Source,
     mut c: Cursor,
     class: ClassDef,
     count: u64,
@@ -284,9 +389,9 @@ priv fn Lister.add_declared_methods(
         let repeated = i > 0 && method.index == previous
         previous = method.index
         if repeated { continue }
-        let size = file.method_size(method, mut lister.effort)?
-        lister.add_method(file, method.index, true, size)?
-        if file.method(method.index)?.class == class.class { declared[method.index] = true }
+        let size = source.file.method_size(method, mut lister.effort)?
+        lister.add_method(source, method.index, .Declared, size)?
+        if source.file.method(method.index)?.class == class.class { declared[method.index] = true }
         total += size
     }
     total
@@ -295,14 +400,14 @@ priv fn Lister.add_declared_methods(
 /// Adds the next `count` fields and returns their size. `values` are the values they start with.
 priv fn Lister.add_declared_fields(
     mut lister: Lister,
-    file: File,
+    source: Source,
     mut c: Cursor,
     class: ClassDef,
     count: u64,
     move values: StaticValues,
     mut declared: Vec<bool>,
 ) -> u64 fails { biopsy.Failure } {
-    let annotations = file.field_annotations(class)?
+    let annotations = source.file.field_annotations(class)?
     let total: u64 = 0
     let previous: u64 = 0
     for i in 0..count {
@@ -312,24 +417,24 @@ priv fn Lister.add_declared_fields(
         let size = field.declared_size + REFERENCE_SIZE
         if values.left > 0 { size += values.next_size(mut lister.effort)? }
         if repeated { continue }
-        if annotations.cover(file, field.index, mut lister.effort)? { size += 8 }
-        lister.add_field(file, field.index, true, size)?
-        if file.field(field.index)?.class == class.class { declared[field.index] = true }
+        if annotations.cover(source.file, field.index, mut lister.effort)? { size += 8 }
+        lister.add_field(source, field.index, .Declared, size)?
+        if source.file.field(field.index)?.class == class.class { declared[field.index] = true }
         total += size
     }
     total
 }
 
-/// Adds the methods or fields that are used but not declared in this file. `classes` holds the
+/// Adds the methods or fields that are used but not declared in this source.file. `classes` holds the
 /// class of each one.
 priv fn Lister.add_references(
     mut lister: Lister,
-    file: File,
+    source: Source,
     classes: [u32],
     declared: [bool],
     are_methods: bool,
 ) fails { biopsy.Failure } {
-    let first: Vec<u32> = Vec.filled(file.types.count, NONE)
+    let first: Vec<u32> = Vec.filled(source.file.types.count, NONE)
     let next: Vec<u32> = Vec.filled(classes.len(), NONE)
     let i = classes.len()
     while i > 0 {
@@ -344,7 +449,7 @@ priv fn Lister.add_references(
     for at in 0..classes.len() {
         if first[classes[at]] != at { continue }
         used.push(classes[at])
-        hashes.push(java_hash(file.type_descriptor(classes[at].to_u64())?))
+        hashes.push(java_hash(source.file.type_descriptor(classes[at].to_u64())?))
     }
     for place in java_map_order(hashes) {
         let class = used[place].to_u64()
@@ -353,9 +458,9 @@ priv fn Lister.add_references(
         while index != NONE {
             if !declared[index] {
                 if are_methods {
-                    lister.add_method(file, index.to_u64(), false, REFERENCE_SIZE)?
+                    lister.add_method(source, index.to_u64(), .Used, REFERENCE_SIZE)?
                 } else {
-                    lister.add_field(file, index.to_u64(), false, REFERENCE_SIZE)?
+                    lister.add_field(source, index.to_u64(), .Used, REFERENCE_SIZE)?
                 }
             }
             index = next[index]
@@ -363,6 +468,7 @@ priv fn Lister.add_references(
         let end_member = lister.listing.members.len()
         if end_member == first_member { continue }
         let name = lister.type_name(class)?
-        lister.listing.classes.push(ListedClass { name, defined: false, size: 0, first_member, end_member })
+        let seed = lister.is_seed_class(source, name)
+        lister.listing.classes.push(ListedClass { name, presence: .Used, seed, size: 0, first_member, end_member })
     }
 }

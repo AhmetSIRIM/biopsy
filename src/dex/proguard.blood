@@ -1,0 +1,106 @@
+namespace biopsy.dex
+
+/// What ProGuard or R8 wrote about an app. Each part may be missing.
+pub struct Proguard {
+    key: std.crypto.SipKey
+    mapping: Option<Mapping>
+    seeds: Option<Seeds>
+    removed: Option<Listing>
+}
+
+/// The files that hold it.
+pub struct ProguardFiles {
+    pub mapping: Option<str> = .None
+    pub seeds: Option<str> = .None
+    pub usages: Option<str> = .None
+}
+
+pub fn ProguardFiles.are_missing(files: ProguardFiles) -> bool {
+    files.mapping.is_none() && files.seeds.is_none() && files.usages.is_none()
+}
+
+/// Finds the files in a folder, by their exact names or else by a word in the name. Like
+/// apkanalyzer it then takes a name with `seeds` for the usages and one with `usage` for the seeds.
+/// `path` may also be one of the files.
+pub fn find_proguard_files(path: str) -> ProguardFiles needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let folder = ""
+    let is_folder = std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind is .Dir
+    if is_folder {
+        folder = "$path/"
+        for entry in std.sys.Fs.list(path)? {
+            let name = entry.name
+            let has_word = name.contains("mapping") || name.contains("usage") || name.contains("seeds")
+            if has_word && name.ends_with(".txt") { names.push(name.clone()) }
+        }
+        names.sort()
+    } else {
+        let start = match std.bytes.rfind_byte(path, '/') { .Some(slash) => slash + 1, .None => 0 }
+        folder = path[..start]
+        names.push(path[start..].clone())
+    }
+    let files = ProguardFiles {}
+    for name in names {
+        match name {
+            "mapping.txt" => { files.mapping = .Some("$folder$name") }
+            "seeds.txt" => { files.seeds = .Some("$folder$name") }
+            "usage.txt" => { files.usages = .Some("$folder$name") }
+            _ => ()
+        }
+    }
+    for name in names {
+        if files.mapping.is_none() && name.contains("mapping") {
+            files.mapping = .Some("$folder$name")
+        } else if files.usages.is_none() && name.contains("seeds") {
+            files.usages = .Some("$folder$name")
+        } else if files.seeds.is_none() && name.contains("usage") {
+            files.seeds = .Some("$folder$name")
+        }
+    }
+    files
+}
+
+/// Reads the files. One that cannot be read is reported and left out, as in apkanalyzer.
+pub fn ProguardFiles.read(
+    files: ProguardFiles,
+) -> Proguard needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let key = try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
+    }
+    let proguard = Proguard { key, mapping: .None, seeds: .None, removed: .None }
+    if files.mapping is .Some(path) {
+        if read_text(path)? is .Some(text) {
+            proguard.mapping = Mapping.read(text, key)?
+            if proguard.mapping.is_none() { report_left_out(path, "a line has an unknown form") }
+        }
+    }
+    if files.seeds is .Some(path) {
+        if read_text(path)? is .Some(text) { proguard.seeds = .Some(Seeds.read(text, key)) }
+    }
+    if files.usages is .Some(path) {
+        if read_text(path)? is .Some(text) {
+            proguard.removed = read_usages(text, key)?
+            if proguard.removed.is_none() { report_left_out(path, "a line has an unknown form") }
+        }
+    }
+    proguard
+}
+
+priv fn report_left_out(path: str, reason: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("biopsy: $path is left out: $reason")
+}
+
+/// The content of a file as UTF-8. Bytes that are none are replaced, as Java does it.
+priv fn read_text(
+    path: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } fails { biopsy.Failure } {
+    let content = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            report_left_out(path, "$kind")
+            return .None
+        }
+    }
+    if content.len() > 2147483647 { fail biopsy.Failure { message: "$path is too large" } }
+    if std.bytes.is_valid_utf8(content) { return .Some(content) }
+    .Some(std.bytes.of_str(std.text.from_utf8_lossy(content)))
+}

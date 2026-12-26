@@ -21,6 +21,8 @@ pub struct Node {
     pub defined: bool = false
     /// Shrunk away by ProGuard or R8. A package is, unless something in it is still there.
     pub removed: bool = false
+    /// A ProGuard rule keeps it, or something in it.
+    pub seed: bool = false
     /// Its place among the children of its parent may be wrong.
     unsorted: bool = false
     text: u32
@@ -44,13 +46,17 @@ pub struct PackageTree {
     index: HashIndex
     unsorted: Vec<u32>
     key: std.crypto.SipKey
+    /// Which listing holds what ProGuard or R8 removed, if that is known.
+    removed: u32 = 4294967295
+    /// Lists removed members once more with each dex file, as apkanalyzer does.
+    repeats_removed: bool
 }
 
-pub fn PackageTree.new(key: std.crypto.SipKey) -> PackageTree {
+pub fn PackageTree.new(key: std.crypto.SipKey, repeats_removed: bool) -> PackageTree {
     let index = HashIndex.new()
     index.add(0)
     let root = Node { kind: .Package, text: 0, name: span_between(0, 0), parent: NONE }
-    PackageTree { listings: [], nodes: [root], index, unsorted: [], key }
+    PackageTree { listings: [], nodes: [root], index, unsorted: [], key, repeats_removed }
 }
 
 priv fn PackageTree.name(tree: PackageTree, node: Node) -> [u8] { node.name.of(tree.listings[node.text].text) }
@@ -121,16 +127,20 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     tree.child(parent, .Class, text, span_between(at, end))
 }
 
-/// Reads the dex files of an APK, several at once, into one tree.
+/// Reads the dex files of an APK, several at once, into one tree. It is made for `filter`,
+/// which saves work if removed nodes will not be shown.
 pub fn PackageTree.read(
     data: [u8],
     files: [DexFile],
-) -> PackageTree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
-    let key = try { std.crypto.SipKey.random()? } catch {
-        std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
+    move proguard: Proguard,
+    filter: PackageFilter,
+) -> PackageTree needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    let tree = PackageTree.new(proguard.key, filter.with_removed)
+    let listings = std.tasks.par_map_dynamic(files, 1) { dex => try dex.list(data, proguard) }
+    if proguard.removed.take() is .Some(removed) {
+        tree.removed = 0
+        tree.listings.push(removed)
     }
-    let tree = PackageTree.new(key)
-    let listings = std.tasks.par_map_dynamic(files, 1) { dex => try dex.list(data, key) }
     for listing in move listings {
         match move listing {
             .Ok(l) => tree.add(move l)?,
@@ -141,41 +151,74 @@ pub fn PackageTree.read(
     tree
 }
 
-/// Adds what one dex file holds.
+/// Adds what one dex file holds, and then what ProGuard or R8 removed.
 priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { biopsy.Failure } {
     let text = tree.listings.len().to_u32()
     tree.listings.push(move listing)
+    let is_first = !tree.nodes[ROOT].removed
     tree.nodes[ROOT].removed = true
+    tree.merge(text, true)?
+    tree.listings[text].classes = []
+    tree.listings[text].members = []
+    if tree.removed != NONE { tree.merge(tree.removed, is_first || tree.repeats_removed)? }
+    tree.sort()
+}
+
+priv fn PackageTree.merge(mut tree: PackageTree, text: u32, with_members: bool) fails { biopsy.Failure } {
     for i in 0..tree.listings[text].classes.len() {
         let class = tree.listings[text].classes[i]
+        let before = tree.nodes.len()
         let id = tree.class(text, class.name)?
-        if class.defined {
-            tree.nodes[id].defined = true
-            // apkanalyzer counts members it met without a definition into the class itself here, and
-            // once more at the end if no file defines them.
-            tree.nodes[id].size += class.size + tree.nodes[id].undefined_size
+        if tree.nodes.len() > before { tree.nodes[id].seed = class.seed }
+        match class.presence {
+            .Used => (),
+            .Declared => {
+                tree.nodes[id].defined = true
+                // apkanalyzer counts members it met without a definition into the class itself here,
+                // and once more at the end if no file defines them.
+                tree.nodes[id].size += class.size + tree.nodes[id].undefined_size
+            }
+            .Removed => {
+                tree.nodes[id].defined = false
+                tree.nodes[id].removed = true
+            }
         }
+        if !with_members { continue }
         let new_methods: u32 = 0
         for m in class.first_member..class.end_member {
-            let member = tree.listings[text].members[m]
-            let before = tree.nodes.len()
-            let kind: NodeKind = if member.is_method { .Method } else { .Field }
-            let node = tree.hashed_child(id, kind, text, member.name, member.hash)
-            if member.is_method && tree.nodes.len() > before {
-                tree.nodes[node].methods = 1
-                new_methods += 1
-            }
-            let was_defined = tree.nodes[node].defined
-            if !was_defined && member.defined { tree.nodes[id].undefined_size -= tree.nodes[node].size }
-            if !was_defined && !member.defined { tree.nodes[id].undefined_size += member.size.to_u64() }
-            if member.defined { tree.nodes[node].defined = true }
-            tree.nodes[node].size += member.size.to_u64()
+            if tree.add_member(id, text, tree.listings[text].members[m]) { new_methods += 1 }
         }
         tree.count_methods(id, new_methods)
     }
-    tree.listings[text].classes = []
-    tree.listings[text].members = []
-    tree.sort()
+}
+
+/// Adds a member of a class. Says if it is a method that counts and was not there yet.
+priv fn PackageTree.add_member(mut tree: PackageTree, class: u32, text: u32, member: ListedMember) -> bool {
+    let kind: NodeKind = if member.is_method { .Method } else { .Field }
+    if member.presence is .Removed {
+        let node = tree.append(class, kind, text, member.name, node_hash(member.hash, class, kind))
+        tree.nodes[node].removed = true
+        return false
+    }
+    let before = tree.nodes.len()
+    let id = tree.hashed_child(class, kind, text, member.name, member.hash)
+    let is_new = tree.nodes.len() > before
+    let node = tree.nodes[id]
+    if is_new {
+        node.seed = member.seed
+        if member.is_method { node.methods = 1 }
+    }
+    if !node.defined {
+        if member.presence is .Declared {
+            tree.nodes[class].undefined_size -= node.size
+            node.defined = true
+        } else {
+            tree.nodes[class].undefined_size += member.size.to_u64()
+        }
+    }
+    node.size += member.size.to_u64()
+    tree.nodes[id] = node
+    is_new && member.is_method
 }
 
 /// Adds to the number of methods of a class and all packages around it.
@@ -237,29 +280,43 @@ pub fn PackageTree.sum(mut tree: PackageTree) {
             if node.defined { parent.defined = true }
             if !node.removed { parent.removed = false }
         }
+        if node.seed { parent.seed = true }
         tree.nodes[node.parent] = parent
         id -= 1
     }
 }
 
+/// Which nodes are shown. Nodes inside a hidden one are hidden too.
+@derive(Copy)
+pub struct PackageFilter {
+    /// Hides what the dex files use but do not define.
+    pub defined_only: bool = false
+    /// Shows what ProGuard or R8 removed.
+    pub with_removed: bool = false
+}
+
 /// Goes through a tree, each node before its children.
 pub struct PackageWalk {
-    defined_only: bool
+    filter: PackageFilter
     current: u32 = 4294967295
     /// The full name of the package around the current node, and its length for each node further out.
     package: std.bytes.Bytes
     outer: Vec<u64>
 }
 
-pub fn PackageTree.walk(tree: PackageTree, defined_only: bool) -> PackageWalk {
-    PackageWalk { defined_only, package: std.bytes.Bytes.new(), outer: Vec.with_capacity(tree.listings.len()) }
+pub fn PackageTree.walk(tree: PackageTree, filter: PackageFilter) -> PackageWalk {
+    PackageWalk { filter, package: std.bytes.Bytes.new(), outer: Vec.with_capacity(tree.listings.len()) }
 }
 
 /// The first node to show among `start` and its later siblings.
 priv fn PackageWalk.shown(walk: PackageWalk, tree: PackageTree, start: u32) -> u32 {
     let id = start
-    while id != NONE && walk.defined_only && !tree.nodes[id].defined { id = tree.nodes[id].next }
-    id
+    while id != NONE {
+        let node = tree.nodes[id]
+        if (node.defined || !walk.filter.defined_only) && (!node.removed || walk.filter.with_removed) { return id }
+        id = node.next
+    }
+    NONE
 }
 
 /// The next node, until all were seen.

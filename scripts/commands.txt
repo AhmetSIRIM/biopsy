@@ -18,3 +18,5 @@ dex references --files classes2.dex
 dex packages
 dex packages --defined-only
 dex packages --files classes.dex
+dex packages --show-removed
+dex packages --proguard-mappings no/such/file

@@ -78,14 +78,14 @@ pub fn select_dex_files(move found: Vec<DexFile>, names: [str]) -> Vec<DexFile> 
     selected
 }
 
-/// Lists what a dex file declares and uses. The hashes of the names are made with `key`.
-pub fn DexFile.list(dex: DexFile, data: [u8], key: std.crypto.SipKey) -> Listing fails { biopsy.Failure } {
-    let .Some(entry) = dex.entry else { return File.open(data, dex.header_at)?.list(key)? }
+/// Lists what a dex file declares and uses.
+pub fn DexFile.list(dex: DexFile, data: [u8], proguard: Proguard) -> Listing fails { biopsy.Failure } {
+    let .Some(entry) = dex.entry else { return File.open(data, dex.header_at)?.list(proguard)? }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(key)?
+        return File.open(content, dex.header_at)?.list(proguard)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(key)?
+    File.open(content, dex.header_at)?.list(proguard)?
 }
 
 /// Writes a path as Java does, without empty parts.
