@@ -74,7 +74,8 @@ for apk in "$@"; do
   while read -r line; do printf '%s\0' "${apk}" "${line}" "${key}"; done \
     < <(grep -v '^#' "${here}/commands.txt")
 done >"${work}/jobs"
-# Read from a file, because the bash of macOS gives up without a word when it waits on a full pipe.
+# Read from a file, because the bash of macOS stops without a word when a child process ends while it
+# waits on a full pipe.
 xargs -0 -n 3 -P "${JOBS:-4}" bash -euo pipefail -c 'compare_one "$@"' _ <"${work}/jobs"
 cat "${work}"/*/result >"${work}/log"
 
