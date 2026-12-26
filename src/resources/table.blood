@@ -15,6 +15,9 @@ const LONGEST_LINE: u64 = 67108864
 const SPARSE: u8 = 1
 const SHORT_OFFSETS: u8 = 2
 
+/// How many numbers a sparse type can give to its entries.
+const SPARSE_NUMBERS: u64 = 65536
+
 /// The bits of an entry that say what follows its head.
 const COMPLEX: u16 = 1
 const COMPACT: u16 = 8
@@ -177,32 +180,30 @@ priv fn Table.type_in(table: Table, package: Package, type_name: str, configurat
     fail biopsy.Failure { message: "the type $type_name has no configuration $configuration" }
 }
 
-/// Where the entries of a type begin, in the order of their numbers.
-priv fn entry_places(data: [u8], t: TypeTable) -> Vec<u64> fails { biopsy.Failure } {
-    let places: Vec<u64> = []
+/// Where the entry at `index` begins, if there is one.
+priv fn entry_place(data: [u8], t: TypeTable, index: u64) -> Option<u64> fails { biopsy.Failure } {
     if (t.flags & SPARSE) != 0 {
-        let numbered: Vec<(u16, u64, u64)> = []
-        for i in 0..t.entry_count {
-            let offset = u16_at(data, t.offsets_at + i * 4 + 2)?.to_u64() * 4
-            numbered.push((u16_at(data, t.offsets_at + i * 4)?, i, t.entries_at + offset))
-        }
-        numbered.sort()
-        for i in 0..numbered.len() {
-            if i + 1 < numbered.len() && numbered[i + 1].0 == numbered[i].0 { continue }
-            places.push(numbered[i].2)
-        }
-        return places
+        return .Some(t.entries_at + u16_at(data, t.offsets_at + index * 4 + 2)?.to_u64() * 4)
     }
+    if (t.flags & SHORT_OFFSETS) != 0 {
+        let offset = u16_at(data, t.offsets_at + index * 2)?
+        return if offset == 0xffff { .None } else { .Some(t.entries_at + offset.to_u64() * 4) }
+    }
+    let offset = u32_at(data, t.offsets_at + index * 4)?
+    if offset == NO_ENTRY { .None } else { .Some(t.entries_at + offset.to_u64()) }
+}
+
+/// Reads all places, so that a damaged table prints nothing. A sparse type stores its entries in any
+/// order and with a number each. Its places are returned by number, and the last one of a number counts.
+priv fn check_places(data: [u8], t: TypeTable) -> Vec<Option<u64>> fails { biopsy.Failure } {
+    let numbered: Vec<Option<u64>> = std.Vec.filled(if (t.flags & SPARSE) != 0 { SPARSE_NUMBERS } else { 0 }, .None)
     for i in 0..t.entry_count {
-        if (t.flags & SHORT_OFFSETS) != 0 {
-            let offset = u16_at(data, t.offsets_at + i * 2)?
-            if offset != 0xffff { places.push(t.entries_at + offset.to_u64() * 4) }
-        } else {
-            let offset = u32_at(data, t.offsets_at + i * 4)?
-            if offset != NO_ENTRY { places.push(t.entries_at + offset.to_u64()) }
-        }
+        let place = entry_place(data, t, i)?
+        if (t.flags & SPARSE) == 0 { continue }
+        let number = u16_at(data, t.offsets_at + i * 4)?.to_u64()
+        numbered[number] = place
     }
-    places
+    numbered
 }
 
 priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
@@ -222,8 +223,9 @@ pub struct Lines {
     data: [u8]
     strings: StringPool
     keys: StringPool
-    places: Vec<u64>
-    next_place: u64 = 0
+    entries: TypeTable
+    numbered: Vec<Option<u64>>
+    next_index: u64 = 0
     budget: TextBudget
     line: std.bytes.Bytes
 }
@@ -231,10 +233,12 @@ pub struct Lines {
 /// Prepares the lines for a type in one configuration.
 pub fn Table.lines(table: Table, package: Package, type_name: str, configuration: str) -> Lines fails { biopsy.Failure } {
     let .Some(strings) = table.strings else { fail damaged("the table has no strings") }
+    let entries = table.type_in(package, type_name, configuration)?
     Lines {
         data: table.data
         strings: read_pool(table.data, strings)?
-        places: entry_places(table.data, table.type_in(package, type_name, configuration)?)?
+        entries
+        numbered: check_places(table.data, entries)?
         keys: package.keys(table.data)?
         budget: TextBudget { left: LONGEST_LISTING }
         line: std.bytes.Bytes.new()
@@ -245,9 +249,15 @@ pub fn Table.lines(table: Table, package: Package, type_name: str, configuration
 pub fn Lines.line(lines: Lines) -> [u8] { lines.line.view_of() }
 
 priv fn Lines.next_entry(mut lines: Lines) -> Option<Entry> fails { biopsy.Failure } {
-    if lines.next_place == lines.places.len() { return .None }
-    lines.next_place += 1
-    .Some(read_entry(lines.data, lines.places[lines.next_place - 1])?)
+    let is_sparse = (lines.entries.flags & SPARSE) != 0
+    let count = if is_sparse { lines.numbered.len() } else { lines.entries.entry_count }
+    while lines.next_index < count {
+        let index = lines.next_index
+        lines.next_index += 1
+        let place = if is_sparse { lines.numbered[index] } else { entry_place(lines.data, lines.entries, index)? }
+        if place is .Some(at) { return .Some(read_entry(lines.data, at)?) }
+    }
+    .None
 }
 
 /// Moves to the name of the next resource. `false` means that there is no more.

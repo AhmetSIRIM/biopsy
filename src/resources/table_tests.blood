@@ -81,18 +81,23 @@ priv fn test_table() -> Vec<u8> { test_table_of(test_entries(), []) }
 
 /// The same with other entries and with more chunks at the end.
 priv fn test_table_of(entries: [u8], more: [u8]) -> Vec<u8> {
-    let types = test_pool(["string"], false)
-    let keys = test_pool(["one", "two", "three"], true)
-    let content = types.clone()
-    content.push_bytes(keys)
-    content.push_bytes(test_chunk(TYPE_SPEC, test_numbers([1, 0]), []))
-    content.push_bytes(test_type(0, test_configuration(64, []), 4, test_numbers([0, NO_ENTRY, 16, 24]), entries))
+    let content = test_type(0, test_configuration(64, []), 4, test_numbers([0, NO_ENTRY, 16, 24]), entries)
     let short: Vec<u8> = []
     for offset in [6u16, 0xffff, 4, 0] { short.push_u16_le(offset) }
     content.push_bytes(test_type(SHORT_OFFSETS, test_configuration(64, [(12, 2)]), 4, short, entries))
     let sparse: Vec<u8> = []
     for number in [9u16, 6, 3, 4, 9, 0] { sparse.push_u16_le(number) }
     content.push_bytes(test_type(SPARSE, test_configuration(64, [(12, 1)]), 3, sparse, entries))
+    test_table_around(content, more)
+}
+
+/// A table with these tables of the type "string".
+priv fn test_table_around(tables: [u8], more: [u8]) -> Vec<u8> {
+    let types = test_pool(["string"], false)
+    let content = types.clone()
+    content.push_bytes(test_pool(["one", "two", "three"], true))
+    content.push_bytes(test_chunk(TYPE_SPEC, test_numbers([1, 0]), []))
+    content.push_bytes(tables)
     let head = test_numbers([127])
     for i in 0..128 { head.push_u16_le(if i < 3 { b"app"[i].to_u16() } else { 0 }) }
     head.push_bytes(test_numbers([288, 0, 288 + types.len().to_u32(), 0, 0]))
@@ -154,6 +159,31 @@ test "a table gives the values of a resource" {
         assert value(data, "land", "two")? == "true\n"
         assert value(data, "default", "three")? == "3, 2\n"
         assert value(data, "port", "three")? == ""
+    }
+}
+
+test "a sparse type keeps one place for each number" {
+    provide { std.sys.Host } {
+        let offsets: Vec<u8> = []
+        for i in 0u16..1000 {
+            offsets.push_u16_le(i % 4)
+            offsets.push_u16_le(if i < 996 { 0 } else { 4 })
+        }
+        let data = test_table_around(test_type(SPARSE, test_configuration(64, []), 1000, offsets, test_entries()), [])
+        let table = Table.read(data)?
+        assert table.lines(table.package(.None)?, "string", "default")?.numbered.len() == SPARSE_NUMBERS
+        assert names(data, "default")? == "two\n".repeat(4)
+    }
+}
+
+test "damage in the last places of a type is found before the first line" {
+    provide { std.sys.Host } {
+        for flags in [0u8, SHORT_OFFSETS, SPARSE] {
+            let offsets = std.Vec.filled(8, 0u8)
+            let data = test_table_around(test_type(flags, test_configuration(64, []), 4000, offsets, test_entries()), [])
+            let table = Table.read(data)?
+            assert (try table.lines(table.package(.None)?, "string", "default")).is_err()
+        }
     }
 }
 
