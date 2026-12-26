@@ -15,7 +15,7 @@ pub fn apk_download_size(
     data: [u8],
     input: biopsy.cli.Input,
     mut out: std.io.StdoutWriter,
-) needs { std.sys.Fs, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
     let _ = biopsy.archive.read_entries(data)?
     if data.len() > biopsy.gzip.MAX_INPUT { fail biopsy.Failure { message: "the APK is larger than 4 GiB" } }
     let size = biopsy.gzip.size_of_file(fd)?

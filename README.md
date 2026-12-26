@@ -42,9 +42,13 @@ Different on purpose:
   arithmetic overflows there.
 - `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
   as one whose version code is a reference.
-- A `resources` command looks only at the parts it needs, so it can answer although another part is
-  damaged.
 - `resources xml` does not care what the APK is called. apkanalyzer wants a name that ends in `.apk`.
+- Damage in a part that a command does not need is not noticed, and permission names are printed
+  with odd characters such as NUL.
+- XML that would be longer than 64 MiB as text, or that has far more namespaces than any real file, is
+  refused.
+- For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
+  as a second prefix for the same address.
 
 ## License
 

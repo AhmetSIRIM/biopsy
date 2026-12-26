@@ -6,9 +6,10 @@ namespace biopsy.manifest
 
 const HEADER: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
 
-/// Java's parser refuses elements with more attributes.
+/// Limits that keep a damaged file from costing much. No real manifest comes near them.
 const MOST_ATTRIBUTES: u64 = 10000
 const MOST_BINDINGS: u64 = 256
+const LONGEST_NAME: u64 = 1000
 
 priv fn invalid(what: str) -> biopsy.Failure { biopsy.Failure { message: "the manifest is not valid as XML text: $what" } }
 
@@ -105,11 +106,54 @@ pub fn Reader.next(mut r: Reader) -> Option<Tag> fails { biopsy.Failure } {
             let start = r.open[r.open.len() - 1]
             if r.text[start.from..start.to] != r.text[name.from..name.to] { fail invalid("an element ends with another name") }
             r.close()
+        } else if r.peek() == '!' {
+            r.skip_markup()?
+        } else if r.peek() == '?' {
+            r.skip_instruction()?
         } else {
             return .Some(r.read_tag()?)
         }
     }
     .None
+}
+
+/// Skips a comment or a CDATA section. A document type is refused.
+priv fn Reader.skip_markup(mut r: Reader) fails { biopsy.Failure } {
+    let rest = r.text[r.at..]
+    if rest.starts_with(b"!--") {
+        r.skip_raw(r.at + 3, b"--")?
+        r.expect('>')?
+    } else if rest.starts_with(b"![CDATA[") && r.open.len() > 0 {
+        r.skip_raw(r.at + 8, b"]]>")?
+    } else {
+        fail invalid("it contains <!")
+    }
+}
+
+/// Skips a processing instruction, such as `<?name text?>`.
+priv fn Reader.skip_instruction(mut r: Reader) fails { biopsy.Failure } {
+    r.at += 1
+    let name = r.read_name()?
+    let target = r.text[name.from..name.to]
+    if r.prefix(name).len() > 0 || std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(target), "xml") { fail invalid("an instruction has a wrong name") }
+    if !is_space(r.peek()) && !r.text[r.at..].starts_with(b"?>") { fail invalid("an instruction is damaged") }
+    r.skip_raw(r.at, b"?>")?
+}
+
+/// Moves behind the next `end`. What comes before it is text without references.
+priv fn Reader.skip_raw(mut r: Reader, from: u64, end: [u8]) fails { biopsy.Failure } {
+    let to = r.text.find(from, r.text.len(), end)
+    if to == r.text.len() { fail invalid("it ends too early") }
+    check_characters(r.text[from..to])?
+    r.at = to + end.len()
+}
+
+priv fn check_characters(text: [u8]) fails { biopsy.Failure } {
+    for i in 0..text.len() {
+        if text[i] < 32 && !is_space(text[i]) { fail invalid("it contains a control character") }
+        // The bytes of U+FFFE and U+FFFF.
+        if text[i] == 0xef && i + 2 < text.len() && text[i + 1] == 0xbf && text[i + 2] >= 0xbe { fail invalid("it contains a character that XML does not allow") }
+    }
 }
 
 priv fn Reader.close(mut r: Reader) {
@@ -173,6 +217,7 @@ priv fn Reader.check_names(r: Reader, tag: Tag) fails { biopsy.Failure } {
     for i in 1..names.len() {
         if r.text[names[i].from..names[i].to] == r.text[names[i - 1].from..names[i - 1].to] { fail invalid("an attribute comes twice") }
     }
+    if r.prefix(tag.name) == b"xmlns" { fail invalid("an element has the prefix xmlns") }
     names.push(tag.name)
     for f in tag.fields { let _ = unescape(r.text[f.value.from..f.value.to])? }
     for name in names {
@@ -212,7 +257,7 @@ priv fn Reader.read_name(mut r: Reader) -> Span fails { biopsy.Failure } {
         }
         r.at += 1
     }
-    if starts { fail invalid("a name is damaged") }
+    if starts || r.at - from > LONGEST_NAME { fail invalid("a name is damaged") }
     Span { from, to: r.at }
 }
 
@@ -230,6 +275,7 @@ priv fn Reader.check_content(r: Reader, content: [u8]) fails { biopsy.Failure } 
 
 /// Decodes the value of an attribute: `&amp;` and the like, and every line break as a space.
 priv fn unescape(raw: [u8]) -> str fails { biopsy.Failure } {
+    check_characters(raw)?
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let at: u64 = 0
     while at < raw.len() {
@@ -244,13 +290,10 @@ priv fn unescape(raw: [u8]) -> str fails { biopsy.Failure } {
             if c == '\r' && at < raw.len() && raw[at] == '\n' { at += 1 }
             out.push_byte(' ')
         } else {
-            if c < 32 { fail invalid("it contains a control character") }
             out.push_byte(c)
         }
     }
-    let text = std.text.from_utf8_lossy(out)
-    if text.contains("\u{fffe}") || text.contains("\u{ffff}") { fail invalid("it contains a character that XML does not allow") }
-    text
+    std.text.from_utf8_lossy(out)
 }
 
 priv fn entity(name: [u8]) -> u32 fails { biopsy.Failure } {
