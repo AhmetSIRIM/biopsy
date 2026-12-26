@@ -24,14 +24,13 @@ const NO_ENTRY: u32 = 0xffffffff
 /// A `resources.arsc` file.
 pub struct Table {
     data: [u8]
-    strings: StringPool
+    strings: Option<Chunk>
     packages: Vec<Package>
 }
 
+/// A package by name and place. Its names of types and keys are looked up when a command needs them.
 pub struct Package {
     name: str
-    types: StringPool
-    keys: StringPool
     content: Chunk
 }
 
@@ -61,20 +60,20 @@ enum EntryKind {
 pub fn Table.read(data: [u8]) -> Table fails { biopsy.Failure } {
     let whole = read_chunk(data, 0)?
     if whole.kind != TABLE { fail damaged("they are not a resource table") }
-    let strings: Option<StringPool> = .None
+    let strings: Option<Chunk> = .None
     let found: Vec<Package> = []
     let at = whole.at + whole.header
     while at < whole.end() {
         let child = read_chunk(data, at)?
-        if child.kind == STRING_POOL { strings = .Some(read_pool(data, child)?) }
+        if child.kind == STRING_POOL { strings = .Some(child) }
         if child.kind == PACKAGE {
             if found.len() == MOST_PACKAGES { fail damaged("the table has too many packages") }
-            found.push(read_package(data, child)?)
+            found.push(Package { name: read_package_name(data, child.at + 12)?, content: child })
         }
         at = child.end()
     }
-    let .Some(pool) = strings else { fail damaged("the table has no strings") }
-    Table { data, strings: pool, packages: in_java_order(found) }
+    if strings.is_none() { fail damaged("the table has no strings") }
+    Table { data, strings, packages: in_java_order(found) }
 }
 
 /// Packages with one name stay together, at the place of the first.
@@ -88,19 +87,13 @@ priv fn in_java_order(found: Vec<Package>) -> Vec<Package> {
     sorted
 }
 
-priv fn read_package(data: [u8], chunk: Chunk) -> Package fails { biopsy.Failure } {
-    let types_at = chunk.at + u32_at(data, chunk.at + 268)?.to_u64()
-    let keys_at = chunk.at + u32_at(data, chunk.at + 276)?.to_u64()
-    Package {
-        name: read_package_name(data, chunk.at + 12)?
-        types: read_package_pool(data, types_at)?
-        keys: read_package_pool(data, keys_at)?
-        content: chunk
-    }
-}
+priv fn Package.types(package: Package, data: [u8]) -> StringPool fails { biopsy.Failure } { package.pool(data, 268)? }
 
-priv fn read_package_pool(data: [u8], at: u64) -> StringPool fails { biopsy.Failure } {
-    let chunk = read_chunk(data, at)?
+priv fn Package.keys(package: Package, data: [u8]) -> StringPool fails { biopsy.Failure } { package.pool(data, 276)? }
+
+/// The names whose place is stored at `field`.
+priv fn Package.pool(package: Package, data: [u8], field: u64) -> StringPool fails { biopsy.Failure } {
+    let chunk = read_chunk(data, package.content.at + u32_at(data, package.content.at + field)?.to_u64())?
     if chunk.kind != STRING_POOL { fail damaged("a package has no names") }
     read_pool(data, chunk)?
 }
@@ -130,7 +123,7 @@ pub fn Table.package_names(table: Table) -> Vec<str> { [p.name.clone() for p in 
 priv fn Table.types(table: Table, package: Package, name: str) -> Vec<TypeTable> fails { biopsy.Failure } {
     let data = table.data
     let budget = TextBudget {}
-    let types = package.types
+    let types = package.types(data)?
     let id: u32 = 0
     while id < types.count && string_at(mut budget, data, types, id)? != name { id += 1 }
     if id == types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
@@ -225,11 +218,12 @@ pub struct Lines {
 
 /// Prepares the lines for a type in one configuration.
 pub fn Table.lines(table: Table, package: Package, type_name: str, configuration: str) -> Lines fails { biopsy.Failure } {
+    let .Some(strings) = table.strings else { fail damaged("the table has no strings") }
     Lines {
         data: table.data
-        strings: table.strings
+        strings: read_pool(table.data, strings)?
         places: entry_places(table.data, table.type_in(package, type_name, configuration)?)?
-        keys: package.keys
+        keys: package.keys(table.data)?
         budget: TextBudget { left: LONGEST_LISTING }
         line: std.bytes.Bytes.new()
     }

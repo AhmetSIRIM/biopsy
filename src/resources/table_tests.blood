@@ -62,10 +62,10 @@ priv fn test_entries() -> Vec<u8> {
 
 /// A table with the package "app" and the type "string" in three configurations, one for each way
 /// to store where the entries are.
-priv fn test_table() -> Vec<u8> { test_table_of(test_entries()) }
+priv fn test_table() -> Vec<u8> { test_table_of(test_entries(), []) }
 
-/// The same with other entries.
-priv fn test_table_of(entries: [u8]) -> Vec<u8> {
+/// The same with other entries and with more chunks at the end.
+priv fn test_table_of(entries: [u8], more: [u8]) -> Vec<u8> {
     let types = test_pool(["string"], false)
     let keys = test_pool(["one", "two", "three"], true)
     let content = types.clone()
@@ -83,6 +83,7 @@ priv fn test_table_of(entries: [u8]) -> Vec<u8> {
     head.push_bytes(test_numbers([288, 0, 288 + types.len().to_u32(), 0, 0]))
     let body = test_pool(["zero", "text"], true)
     body.push_bytes(test_chunk(PACKAGE, head, content))
+    body.push_bytes(more)
     test_chunk(TABLE, test_numbers([1]), body)
 }
 
@@ -104,6 +105,14 @@ priv fn value(
     let out = std.bytes.Bytes.new()
     while lines.next_value(name)? { out.push_bytes(lines.line()) }
     std.text.from_utf8_lossy(out)
+}
+
+/// A package that has only a name.
+priv fn test_empty_package(name: str) -> Vec<u8> {
+    let head = test_numbers([1])
+    for i in 0..128 { head.push_u16_le(if i < name.len() { name.byte(i).to_u16() } else { 0 }) }
+    head.push_bytes(test_numbers([0, 0, 0, 0, 0]))
+    test_chunk(PACKAGE, head, [])
 }
 
 test "a table gives its packages, configurations and names" {
@@ -130,13 +139,22 @@ test "a table gives the values of a resource" {
     }
 }
 
+test "a package without names does not hide the others" {
+    provide { std.sys.Host } {
+        let table = Table.read(test_table_of(test_entries(), test_empty_package("bare")))?
+        assert table.package_names().len() == 2
+        assert table.configurations(table.package(.Some("app"))?, "string")? == ["default", "land", "port"]
+        assert (try table.configurations(table.package(.Some("bare"))?, "string")).is_err()
+    }
+}
+
 test "the lines before a damaged entry are made" {
     provide { std.sys.Host } {
         for key in [NO_STRING, 9] {
             let entries = test_entry(0, 0, test_value(STRING, 1))
             entries.push_bytes(test_entry(key, 0, test_value(STRING, 1)))
             entries.push_bytes(std.Vec.filled(40, 0u8))
-            let table = Table.read(test_table_of(entries))?
+            let table = Table.read(test_table_of(entries, []))?
             let package = table.package(.None)?
             let names = table.lines(package, "string", "default")?
             assert names.next_name()?
