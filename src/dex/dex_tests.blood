@@ -588,13 +588,27 @@ test "all dex files share one reserve" {
         let reserve = RESERVE
         let text = file.list(1000, mut reserve, no_proguard())?.text.len()
         let needed = RESERVE.text - reserve.text
-        assert needed == text - file.own_share(1000)
+        assert needed == text - file.own_text(1000)
         // Enough for two of them, but not for three.
         reserve.text = needed * 3 - 1
         for _ in 0..2 { assert (try file.list(1000, mut reserve, no_proguard())).is_ok() }
         let error = (try file.list(1000, mut reserve, no_proguard())).err()
         // Nothing is wrong with the file itself.
         assert error is .Some(e) && e.message.starts_with("the names of all")
+    }
+}
+
+test "an APK gets the reserve only once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let content = with_long_signatures()?
+        let reserve = RESERVE
+        let _ = File.open(content, 0)?.list(1, mut reserve, no_proguard())?
+        let fitting = RESERVE.text / (RESERVE.text - reserve.text)
+        let samples: Vec<biopsy.archive.Sample> = []
+        for i in 0..fitting { samples.push(biopsy.archive.Sample { name: "$i.dex", content: content.clone() }) }
+        assert !is_refused(biopsy.archive.zip(samples))
+        samples.push(biopsy.archive.Sample { name: "last.dex", content })
+        assert is_refused(biopsy.archive.zip(samples))
     }
 }
 
