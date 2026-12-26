@@ -128,6 +128,19 @@ test "files with unknown lines are left out" {
     assert (try read_usages(b"a.B:\n   \n", key)).is_err()
 }
 
+test "equal lines cost no more than others" {
+    let line = "com.example.Start: int counter\n"
+    let seeds = Seeds.read(std.bytes.of_str(line.repeat(100000)), no_proguard().key)
+    assert seeds.items.len() == 1 && seeds.has(.Field, "com.example.Start", "counter")
+    provide { std.tasks.PoolTasks } {
+        let all = no_proguard()
+        all.removed = read_usages(std.bytes.of_str("a.B:\n${"    int x\n".repeat(100000)}"), all.key)?
+        let tree = PackageTree.read(apk(), find_dex_files(apk(), "")?, move all, PackageFilter { with_removed: true })?
+        // Each line is shown, but the index knows only the first.
+        assert tree.nodes.len() > 100000 && tree.index.used < 100
+    }
+}
+
 test "the files are found by their names" {
     provide { std.sys.Host } {
         let temporary = std.test.TempDir.new()?

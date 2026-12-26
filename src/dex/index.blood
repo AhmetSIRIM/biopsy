@@ -7,6 +7,7 @@ const NONE: u32 = 4294967295
 /// their numbers, which count from 0 in the order in which they were added.
 pub struct HashIndex {
     slots: Vec<u32>
+    used: u64 = 0
     hashes: Vec<u32>
 }
 
@@ -33,20 +34,24 @@ pub fn HashIndex.find(index: HashIndex, hash: u64, is_wanted: |u32| -> bool) -> 
     NONE
 }
 
-/// Adds the next item, also if there is one with the same name already.
+/// Adds the next item, which has a name of its own.
 pub fn HashIndex.add(mut index: HashIndex, hash: u64) {
-    index.hashes.push((hash & 0xFFFFFFFF).to_u32())
-    if index.hashes.len() > index.slots.len() / 2 {
-        index.slots = Vec.filled(index.slots.len() * 4, NONE)
-        for item in 0..index.hashes.len() { index.place(item) }
-    } else {
-        index.place(index.hashes.len() - 1)
+    if index.used == index.slots.len() / 2 {
+        let old = std.mem.replace(mut index.slots, Vec.filled(index.slots.len() * 4, NONE))
+        for item in old { if item != NONE { index.place(item) } }
     }
+    index.skip(hash)
+    index.place((index.hashes.len() - 1).to_u32())
+    index.used += 1
 }
 
-priv fn HashIndex.place(mut index: HashIndex, item: u64) {
+/// Counts the next item without making it known. This is for one whose name is there already: many
+/// equal names would otherwise be passed one by one.
+pub fn HashIndex.skip(mut index: HashIndex, hash: u64) { index.hashes.push((hash & 0xFFFFFFFF).to_u32()) }
+
+priv fn HashIndex.place(mut index: HashIndex, item: u32) {
     let mask = index.slots.len() - 1
     let slot = index.hashes[item].to_u64() & mask
     while index.slots[slot] != NONE { slot = (slot + 1) & mask }
-    index.slots[slot] = item.to_u32()
+    index.slots[slot] = item
 }

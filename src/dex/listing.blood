@@ -119,7 +119,7 @@ pub fn File.list(file: File, sharers: u64, proguard: Proguard) -> Listing fails 
 @inline
 priv fn Lister.span_from(lister: Lister, start: u64) -> Span fails { biopsy.Failure } {
     let end = lister.listing.text.len()
-    if end > lister.longest_text { fail damaged("its names are too long") }
+    if end > lister.longest_text { fail biopsy.Failure { message: "the names of all classes and members are too long" } }
     span_between(start, end)
 }
 

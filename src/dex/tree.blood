@@ -84,25 +84,22 @@ priv fn PackageTree.hashed_child(
 ) -> u32 {
     let place = node_hash(hash, parent, kind)
     let wanted = name.of(tree.listings[text].text)
-    let found = tree.index.find(place) { i =>
-        let node = tree.nodes[i]
-        node.parent == parent && node.kind == kind && std.slice.eq(tree.name(node), wanted)
-    }
+    let found = tree.find_child(parent, kind, wanted, place)
     if found != NONE { return found }
-    tree.append(parent, kind, text, name, place)
+    tree.index.add(place)
+    tree.append(parent, kind, text, name)
 }
 
-/// Adds a child at the end of `parent`.
-priv fn PackageTree.append(
-    mut tree: PackageTree,
-    parent: u32,
-    kind: NodeKind,
-    text: u32,
-    name: Span,
-    place: u64,
-) -> u32 {
+priv fn PackageTree.find_child(tree: PackageTree, parent: u32, kind: NodeKind, name: [u8], place: u64) -> u32 {
+    tree.index.find(place) { i =>
+        let node = tree.nodes[i]
+        node.parent == parent && node.kind == kind && std.slice.eq(tree.name(node), name)
+    }
+}
+
+/// Adds a child at the end of `parent`. The index has to know of it already.
+priv fn PackageTree.append(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 {
     let id = tree.nodes.len().to_u32()
-    tree.index.add(place)
     tree.nodes.push(Node { kind, removed: kind is .Package, text, name, parent })
     let last = tree.nodes[parent].last_child
     if last == NONE { tree.nodes[parent].first_child = id } else { tree.nodes[last].next = id }
@@ -118,7 +115,7 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     let dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
     let depth: u64 = 0
     while dot < end {
-        if depth == DEEPEST_PACKAGE { fail damaged("too many packages inside each other") }
+        if depth == DEEPEST_PACKAGE { fail biopsy.Failure { message: "a class lies in too many packages" } }
         parent = tree.child(parent, .Package, text, span_between(at, dot))
         at = dot + 1
         dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
@@ -196,7 +193,11 @@ priv fn PackageTree.merge(mut tree: PackageTree, text: u32, with_members: bool) 
 priv fn PackageTree.add_member(mut tree: PackageTree, class: u32, text: u32, member: ListedMember) -> bool {
     let kind: NodeKind = if member.is_method { .Method } else { .Field }
     if member.presence is .Removed {
-        let node = tree.append(class, kind, text, member.name, node_hash(member.hash, class, kind))
+        // The same name may come any number of times, and each one is a node.
+        let place = node_hash(member.hash, class, kind)
+        let is_known = tree.find_child(class, kind, member.name.of(tree.listings[text].text), place) != NONE
+        if is_known { tree.index.skip(place) } else { tree.index.add(place) }
+        let node = tree.append(class, kind, text, member.name)
         tree.nodes[node].removed = true
         return false
     }

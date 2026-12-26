@@ -45,7 +45,10 @@ priv fn Seeds.hash(seeds: Seeds, kind: NodeKind, class: [u8], member: [u8]) -> u
 }
 
 priv fn Seeds.add(mut seeds: Seeds, seed: Seed) {
-    seeds.index.add(seeds.hash(seed.kind, seed.class.of(seeds.text), seed.member.of(seeds.text)))
+    let class = seed.class.of(seeds.text)
+    let member = seed.member.of(seeds.text)
+    if seeds.has(seed.kind, class, member) { return }
+    seeds.index.add(seeds.hash(seed.kind, class, member))
     seeds.items.push(seed)
 }
 
