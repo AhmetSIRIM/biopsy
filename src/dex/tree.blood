@@ -127,16 +127,16 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     tree.child(parent, .Class, text, span_between(at, end))
 }
 
-/// Reads the dex files of an APK, several at once, into one tree. It is made for `filter`,
+/// Reads the dex files found in an APK, several at once, into one tree. It is made for `filter`,
 /// which saves work if removed nodes will not be shown.
 pub fn PackageTree.read(
     data: [u8],
-    files: [DexFile],
+    found: DexFiles,
     move proguard: Proguard,
     filter: PackageFilter,
 ) -> PackageTree needs { std.tasks.Tasks } fails { biopsy.Failure } {
     let tree = PackageTree.new(proguard.key, filter.with_removed)
-    let listings = std.tasks.par_map_dynamic(files, 1) { dex => try dex.list(data, proguard) }
+    let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, proguard) }
     if proguard.removed.take() is .Some(removed) {
         tree.removed = 0
         tree.listings.push(removed)

@@ -3,6 +3,20 @@ namespace biopsy.archive
 /// Archives inside archives are opened this many times. An archive can contain itself.
 const DEEPEST_ARCHIVE: u64 = 8
 
+/// Limits for the whole tree. A small archive could otherwise unfold into an endless one.
+const MOST_ARCHIVES: u64 = 10000
+const MOST_NODES: u64 = 2000000
+const MOST_PATH_BYTES: u64 = 268435456
+
+/// What reading may cost, see [Entry.cost]: this much for each byte of the archive, and a part that
+/// is free.
+const COST_RATIO: u64 = 128
+const FREE_COST: u64 = 1073741824
+
+/// Files up to this size are packed at the same time. A larger one is packed alone, on all cores,
+/// so that few of them are in memory at once.
+const SMALL_FILE: u64 = 33554432
+
 const NONE: u64 = 18446744073709551615
 
 /// What a node of the tree stands for.
@@ -22,6 +36,7 @@ pub struct Node {
     first_child: u64 = NONE
     next: u64 = NONE
     linked: bool = false
+    path_len: u64 = 0
     /// Bytes in the archive and after `gzip -9`. `-1` where the archive does not tell.
     pub packed: i64 = -1
     pub gzipped: i64 = -1
@@ -31,38 +46,64 @@ pub struct Node {
 /// lists them, last entry first, since scripts may depend on it.
 pub struct Tree {
     nodes: Vec<Node>
+    archives: u64 = 0
+    path_bytes: u64 = 0
+    /// What reading may still cost.
+    allowance: u64
 }
 
 const ROOT: u64 = 0
 
-/// Reads the tree of an archive. The compressed sizes are counted only if `with_gzip`, because
-/// that means packing every file again.
-pub fn Tree.read(data: [u8], with_gzip: bool) -> Tree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
-    let tree = Tree { nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }] }
-    tree.add_archive(data, ROOT, with_gzip, 0)?
+/// What [Tree.read] finds out about each file besides its name.
+@derive(Copy)
+pub struct Wanted {
+    pub packed: bool = false
+    /// Slow, because it means packing every file again.
+    pub gzipped: bool = false
+}
+
+pub fn Tree.read(data: [u8], wanted: Wanted) -> Tree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let tree = Tree {
+        nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }]
+        allowance: data.len() * COST_RATIO + FREE_COST
+    }
+    tree.add_archive(data, ROOT, wanted, 0)?
     tree.sum_folders()
     tree
 }
 
+priv fn Tree.pay(mut tree: Tree, entry: Entry, data: [u8]) fails { biopsy.Failure } {
+    let cost = entry.cost(data)
+    if cost > tree.allowance { fail biopsy.Failure { message: "the files in the APK take far too much work for its size" } }
+    tree.allowance -= cost
+}
+
 /// Finds the child `name` of `parent`, or adds it.
-priv fn Tree.child(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, parent: u64, name: [u8]) -> u64 {
+priv fn Tree.child(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, parent: u64, name: [u8]) -> u64 fails { biopsy.Failure } {
     let key: Vec<u8> = Vec.with_capacity(name.len() + 8)
     key.push_u64_le(parent)
     key.push_bytes(name)
     if known.get_cloned(key) is .Some(found) { return found }
     let id = tree.nodes.len()
-    tree.nodes.push(Node { kind: .Folder, name: name.to_vec(), parent })
+    let path_len = tree.nodes[parent].path_len + 1 + name.len()
+    tree.path_bytes += path_len
+    if id > MOST_NODES || tree.path_bytes > MOST_PATH_BYTES {
+        fail biopsy.Failure { message: "too many files, or paths that are too long" }
+    }
+    tree.nodes.push(Node { kind: .Folder, name: name.to_vec(), parent, path_len })
     known.insert(move key, id)
     id
 }
 
 /// Finds the node of a path below `top`, adding what is missing on the way.
-priv fn Tree.locate(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, top: u64, path: [u8]) -> u64 {
+priv fn Tree.locate(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, top: u64, path: [u8]) -> u64 fails { biopsy.Failure } {
     let node = top
     let start: u64 = 0
     while start < path.len() {
         let end = path.find_byte(start, path.len(), '/')
-        if end > start { node = tree.child(mut known, node, path[start..end]) }
+        if end > start {
+            node = tree.child(mut known, node, path[start..end])?
+        }
         start = end + 1
     }
     node
@@ -81,30 +122,41 @@ priv fn Tree.link(mut tree: Tree, start: u64) {
     }
 }
 
-priv fn Tree.add_archive(
+fn Tree.add_archive(
     mut tree: Tree,
     data: [u8],
     top: u64,
-    with_gzip: bool,
+    wanted: Wanted,
     depth: u64,
 ) needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    tree.archives += 1
+    if tree.archives > MOST_ARCHIVES { fail biopsy.Failure { message: "too many archives inside the APK" } }
     let entries = read_entries(data)?
-    let sizes: Vec<i64> = if with_gzip { gzip_sizes(data, entries) } else { [] }
+    let sizes: Vec<i64> = []
+    if wanted.gzipped {
+        for entry in entries { if is_packed_again(entry, data) { tree.pay(entry, data)? } }
+        sizes = gzip_sizes(data, entries)?
+    }
     let known: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
     let stored: Vec<u64> = []
     let inner: Vec<(u64, u64)> = []
     for i in 0..entries.len() {
         let entry = entries[i]
-        let id = tree.locate(mut known, top, entry.name(data))
+        let id = tree.locate(mut known, top, entry.name(data))?
         if id == top { continue }
         if !tree.nodes[id].linked {
             tree.nodes[id].linked = true
             stored.push(id)
         }
         if entry.is_folder(data) { continue }
+        if wanted.packed {
+            if entry.packed > data.len() {
+                fail biopsy.Failure { message: "${std.text.from_utf8_lossy(entry.name(data))} is larger than the archive it is in" }
+            }
+            tree.nodes[id].packed = entry.packed.to_i64()
+        }
         tree.nodes[id].kind = .File
-        tree.nodes[id].packed = entry.packed.to_i64()
-        if with_gzip { tree.nodes[id].gzipped = sizes[i] }
+        if wanted.gzipped { tree.nodes[id].gzipped = sizes[i] }
         if is_archive(tree.nodes[id].name) { inner.push((id, i)) }
     }
     for id in stored { tree.link(id) }
@@ -112,16 +164,23 @@ priv fn Tree.add_archive(
         if tree.nodes[id].first_child != NONE { continue }
         try {
             if depth == DEEPEST_ARCHIVE { fail biopsy.Failure { message: "too many archives inside each other" } }
-            let content = unpack(data, entries[i])?
-            tree.add_archive(content, id, with_gzip, depth + 1)?
+            tree.pay(entries[i], data)?
+            if stored_content(data, entries[i])? is .Some(content) {
+                tree.add_archive(content, id, wanted, depth + 1)?
+            } else {
+                let content = unpack(data, entries[i])?
+                tree.add_archive(content, id, wanted, depth + 1)?
+            }
         } catch {
-            biopsy.Failure { message } => { tree.add_error(id, message) }
+            biopsy.Failure { message } => { tree.add_error(id, message)? }
             _ => ?
         }
     }
 }
 
-priv fn Tree.add_error(mut tree: Tree, parent: u64, message: str) {
+priv fn Tree.add_error(mut tree: Tree, parent: u64, message: str) fails { biopsy.Failure } {
+    tree.path_bytes += tree.nodes[parent].path_len + message.len()
+    if tree.path_bytes > MOST_PATH_BYTES { fail biopsy.Failure { message: "too many damaged archives inside the APK" } }
     let id = tree.nodes.len()
     tree.nodes.push(Node { kind: .Error, name: std.bytes.of_str(message), parent, linked: true, packed: 0, gzipped: 0 })
     tree.nodes[parent].first_child = id
@@ -135,14 +194,34 @@ priv fn is_downloaded(name: [u8]) -> bool {
         || std.slice.eq(name, b"BUNDLE-METADATA/com.android.tools.build.gradle/app-metadata.properties")
 }
 
-priv fn gzip_sizes(data: [u8], entries: [Entry]) -> Vec<i64> needs { std.tasks.Tasks } {
-    std.tasks.par_map_dynamic(entries, 4) { entry =>
-        if entry.is_folder(data) || !is_downloaded(entry.name(data)) { -1 } else { gzip_size_of(data, entry) }
+priv fn gzip_sizes(data: [u8], entries: [Entry]) -> Vec<i64> needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    let results: Vec<Result<i64, biopsy.Failure>> = std.tasks.par_map_dynamic(entries, 4) { entry =>
+        if is_large(entry) { Result.Ok(-1) } else { try gzip_size(data, entry) }
     }
+    let sizes: Vec<i64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        if is_large(entries[i]) {
+            sizes.push(gzip_size(data, entries[i])?)
+        } else {
+            match results[i] {
+                .Ok(size) => sizes.push(size),
+                .Err(e) => { fail e.clone() }
+            }
+        }
+    }
+    sizes
 }
 
-priv fn gzip_size_of(data: [u8], entry: Entry) -> i64 {
-    try { biopsy.gzip.size(unpack(data, entry)?).to_i64() } catch { biopsy.Failure { .. } => -1 }
+priv fn is_large(entry: Entry) -> bool { std.num.max(entry.packed, entry.unpacked) > SMALL_FILE }
+
+priv fn is_packed_again(entry: Entry, data: [u8]) -> bool { !entry.is_folder(data) && is_downloaded(entry.name(data)) }
+
+/// Bytes of an entry after `gzip -9`, or `-1` if it is not part of a download.
+priv fn gzip_size(data: [u8], entry: Entry) -> i64 needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    if !is_packed_again(entry, data) { return -1 }
+    if std.num.max(entry.packed, entry.unpacked) > biopsy.gzip.MAX_INPUT { fail biopsy.Failure { message: "a file in the APK is larger than 4 GiB" } }
+    if stored_content(data, entry)? is .Some(content) { return biopsy.gzip.size(content).to_i64() }
+    biopsy.gzip.size(unpack(data, entry)?).to_i64()
 }
 
 /// Lists the nodes from the root down, each folder before its content.

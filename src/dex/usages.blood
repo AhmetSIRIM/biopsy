@@ -34,8 +34,14 @@ priv fn ClassNames.number(mut classes: ClassNames, text: [u8], name: Span, key: 
 }
 
 /// The place of each class when Java lists them from a hash map.
-priv fn ClassNames.places(classes: ClassNames, text: [u8]) -> Vec<u64> {
-    java_map_order([java_hash(name.of(text)) for name in classes.names])
+priv fn ClassNames.places(classes: ClassNames, text: [u8]) -> Vec<u32> {
+    let map = biopsy.java.HashMapOrder.new()
+    for name in classes.names {
+        map.add(biopsy.java.string_hash(name.of(text))) { a, b =>
+            biopsy.java.compare(classes.names[a].of(text), classes.names[b].of(text)) is .Less
+        }
+    }
+    map.keys()
 }
 
 /// A removed member, with the number of its class in [ClassNames].

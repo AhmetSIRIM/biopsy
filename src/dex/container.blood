@@ -1,33 +1,85 @@
 namespace biopsy.dex
 
+/// What reading the entries of an APK may cost, see [biopsy.archive.Entry.cost]: this much for each
+/// byte of the APK, and a part that is free.
+const COST_RATIO: u64 = 128
+const FREE_COST: u64 = 1073741824
+
+const OUTPUT_RATIO: u64 = 32
+const FREE_OUTPUT: u64 = 67108864
+
 /// A dex file inside an APK, or a file on the disk that is one itself.
 pub struct DexFile {
     pub name: Vec<u8>
-    /// The entry of the APK. A file that is itself a dex file has none.
-    entry: Option<biopsy.archive.Entry>
+    place: Place
     header_at: u64
+    /// How many dex files share the bytes of this one.
+    sharers: u64 = 1
+    pub size: u64
     /// How many methods the file declares or uses.
     pub method_count: u64
 }
 
+/// Where the bytes with a dex file are.
+@derive(Copy)
+enum Place {
+    /// The file on the disk is a dex file.
+    Whole
+    Entry(biopsy.archive.Entry)
+    /// Unpacked in [DexFiles.contents], since several dex files need it.
+    Content(u64)
+}
+
+/// The dex files of an APK.
+pub struct DexFiles {
+    pub files: Vec<DexFile>
+    contents: Vec<Vec<u8>>
+    /// What reading further entries may cost.
+    allowance: u64
+}
+
 /// Finds the dex files of an APK by their content, sorted by name. They may have any name and lie
 /// in any folder. `path` is the name of a file that is itself a dex file.
-pub fn find_dex_files(data: [u8], path: str) -> Vec<DexFile> fails { biopsy.Failure } {
-    if version_of(data).is_some() {
-        let file = File.open(data, 0)?
-        return [DexFile { name: java_path(path), entry: .None, header_at: 0, method_count: file.methods.count }]
+pub fn find_dex_files(data: [u8], path: str) -> DexFiles fails { biopsy.Failure } {
+    let found = DexFiles { files: [], contents: [], allowance: data.len() * COST_RATIO + FREE_COST }
+    let entries = try { biopsy.archive.read_entries(data)? } catch {
+        e => {
+            // An APK may begin like a dex file, so this comes second.
+            if version_of(data).is_none() { fail e }
+            let file = File.open(data, 0)?
+            found.files.push(DexFile {
+                name: java_path(path)
+                place: .Whole
+                header_at: 0
+                size: file.size
+                method_count: file.methods.count
+            })
+            return found
+        }
     }
-    let found: Vec<DexFile> = []
-    for entry in biopsy.archive.read_entries(data)? {
-        if !entry.is_folder(data) && entry.unpacked >= HEADER_START { add_entry(mut found, data, entry)? }
+    for entry in entries {
+        if !entry.is_folder(data) && entry.unpacked >= HEADER_START { found.add_entry(data, entry)? }
     }
-    found.sort_by { a, b => std.slice.cmp(a.name, b.name) }
-    keep_last_of_each_name(move found)
+    found.files.sort_by { a, b => biopsy.java.compare(a.name, b.name) }
+    found.keep_last_of_each_name()
+    found
+}
+
+priv fn DexFiles.pay(mut found: DexFiles, cost: u64) fails { biopsy.Failure } {
+    if cost > found.allowance {
+        fail biopsy.Failure { message: "the files in the APK take far too much work for its size" }
+    }
+    found.allowance -= cost
 }
 
 /// Adds the dex files in an entry of the APK. An entry that cannot be read and is not called a dex
 /// file does not matter.
-priv fn add_entry(mut found: Vec<DexFile>, data: [u8], entry: biopsy.archive.Entry) fails { biopsy.Failure } {
+priv fn DexFiles.add_entry(
+    mut found: DexFiles,
+    data: [u8],
+    entry: biopsy.archive.Entry,
+) fails { biopsy.Failure } {
+    found.pay(std.num.min(entry.packed, data.len()))?
     let start: Vec<u8> = try { biopsy.archive.unpack_start(data, entry, HEADER_SIZE)? } catch {
         e => {
             if entry.name(data).ends_with(b".dex") { fail e }
@@ -36,56 +88,101 @@ priv fn add_entry(mut found: Vec<DexFile>, data: [u8], entry: biopsy.archive.Ent
     }
     if version_of(start).is_none() { return }
     if start.len() < HEADER_SIZE { fail damaged("its header is cut off") }
+    check_header(start, 0, entry.unpacked)?
+    found.pay(entry.cost(data))?
+    let name = entry.name(data).to_vec()
     if u32_at(start, 32)? >= entry.unpacked {
         let method_count = u32_at(start, 88)?.to_u64()
-        found.push(DexFile { name: entry.name(data).to_vec(), entry: .Some(entry), header_at: 0, method_count })
-        return
-    }
-    let content = biopsy.archive.unpack(data, entry)?
-    let header_at: u64 = 0
-    let number: u64 = 1
-    while header_at < content.len() {
-        let file = File.open(content, header_at)?
-        let name = entry.name(data).to_vec()
-        if number > 1 { name.push_bytes("/$number") }
-        found.push(DexFile { name, entry: .Some(entry), header_at, method_count: file.methods.count })
-        header_at = file.end
-        number += 1
+        found.files.push(DexFile { name, place: .Entry(entry), header_at: 0, size: entry.unpacked, method_count })
+    } else if biopsy.archive.stored_content(data, entry)? is .Some(content) {
+        found.add_container(content, name, .Entry(entry))?
+    } else {
+        let content = biopsy.archive.unpack(data, entry)?
+        found.add_container(content, name, .Content(found.contents.len()))?
+        found.contents.push(move content)
     }
 }
 
-priv fn keep_last_of_each_name(move found: Vec<DexFile>) -> Vec<DexFile> {
-    let kept: Vec<DexFile> = Vec.with_capacity(found.len())
-    for dex in move found {
+/// Adds the dex files that lie one after the other in `content`.
+priv fn DexFiles.add_container(
+    mut found: DexFiles,
+    content: [u8],
+    name: [u8],
+    place: Place,
+) fails { biopsy.Failure } {
+    let first = found.files.len()
+    let header_at: u64 = 0
+    while header_at < content.len() {
+        let file = File.open(content, header_at)?
+        let number = found.files.len() - first + 1
+        let full_name = name.to_vec()
+        if number > 1 { full_name.push_bytes("/$number") }
+        found.files.push(DexFile {
+            name: move full_name
+            place
+            header_at
+            size: file.size
+            method_count: file.methods.count
+        })
+        header_at += file.size
+    }
+    let sharers = found.files.len() - first
+    for i in first..found.files.len() { found.files[i].sharers = sharers }
+}
+
+priv fn DexFiles.keep_last_of_each_name(mut found: DexFiles) {
+    let kept: Vec<DexFile> = Vec.with_capacity(found.files.len())
+    let all = std.mem.take(mut found.files)
+    for dex in move all {
         if kept.len() > 0 && std.slice.eq(kept[kept.len() - 1].name, dex.name) { kept.truncate(kept.len() - 1) }
         kept.push(move dex)
     }
-    kept
+    found.files = kept
 }
 
-/// Takes the dex files called `names`, in that order. Without names it takes all.
-pub fn select_dex_files(move found: Vec<DexFile>, names: [str]) -> Vec<DexFile> fails { biopsy.Failure } {
-    if names.len() == 0 { return found }
+/// Keeps the dex files called `names`, in that order. Without names it keeps all.
+pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure } {
+    if names.len() == 0 { return }
     let selected: Vec<DexFile> = []
     for name in names {
         if selected.any({ dex => std.slice.eq(dex.name, name) }) {
             fail biopsy.Failure { message: "$name is given more than once" }
         }
-        let place = found.find_index { dex => std.slice.eq(dex.name, name) }
+        let place = found.files.find_index { dex => std.slice.eq(dex.name, name) }
         let .Some(at) = place else { fail biopsy.Failure { message: "there is no dex file $name in the APK" } }
-        selected.push(found[at].clone())
+        selected.push(found.files[at].clone())
     }
-    selected
+    found.files = selected
 }
 
-/// Lists what a dex file declares and uses.
-pub fn DexFile.list(dex: DexFile, data: [u8], proguard: Proguard) -> Listing fails { biopsy.Failure } {
-    let .Some(entry) = dex.entry else { return File.open(data, dex.header_at)?.list(proguard)? }
+/// How many bytes to print about the dex files at most. Every line about a member repeats the name of
+/// its class, so a small file with one very long name could fill the disk.
+pub fn DexFiles.longest_output(found: DexFiles, proguard: Proguard) -> u64 {
+    let size: u64 = 0
+    for dex in found.files { size += dex.size }
+    if proguard.mapping is .Some(mapping) { size += mapping.text.len() }
+    // Removed members come again with each dex file.
+    if proguard.removed is .Some(removed) { size += removed.text.len() * found.files.len() }
+    FREE_OUTPUT + size * OUTPUT_RATIO
+}
+
+/// Lists what one of the dex files declares and uses.
+fn DexFiles.list(
+    found: DexFiles,
+    dex: DexFile,
+    data: [u8],
+    proguard: Proguard,
+) -> Listing fails { biopsy.Failure } {
+    let entry = match dex.place {
+        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, proguard)? }
+        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, proguard)? }
+        .Entry(e) => e
+    }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(proguard)?
+        return File.open(content, dex.header_at)?.list(dex.sharers, proguard)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(proguard)?
+    File.open(content, dex.header_at)?.list(dex.sharers, proguard)?
 }
 
 /// Writes a path as Java does, without empty parts.
