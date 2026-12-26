@@ -22,8 +22,8 @@ pub struct Effort {
 @derive(Copy)
 struct Reserve {
     effort: u64 = 0
-    /// Names in a real app are about as long as the app itself. A small file that repeats long names
-    /// very often would fill the memory.
+    /// Names in a real app are shorter than its dex files, or somewhat longer once a mapping file
+    /// gives them back. A small file that repeats long names very often would fill the memory.
     text: u64 = 0
 }
 
