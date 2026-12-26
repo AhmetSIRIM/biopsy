@@ -54,6 +54,14 @@ test "the last bytes do not match the first string of a moved window" {
     }
 }
 
+test "a block that the last literal fills is the last block" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(16400, 256)
+        let expected: Vec<u64> = [16406, 16407, 16408, 16409, 16410, 16411, 16412, 16413, 16414, 16415, 16416, 16417, 16418, 16421, 16422, 16423, 16424]
+        for i in 0..expected.len() { assert size(data[..16383 + i]) == expected[i] }
+    }
+}
+
 test "a file read in pieces has the size of the whole" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let data = noise(1200000, 9)
