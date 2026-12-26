@@ -1,0 +1,10 @@
+namespace biopsy.commands
+
+test "the manifest and the files under res are binary XML" {
+    for path in ["AndroidManifest.xml", "/AndroidManifest.xml", "AndroidManifest.xml/", "res/a.xml", "res//x/a.xml/", "res\\x\\a.xml"] {
+        assert is_xml_path(path)
+    }
+    for path in ["", "/", "a.xml", "x/AndroidManifest.xml", "res", "res/raw/a.xml", "res/x/a.png", "res/x/a.xml/b"] {
+        assert !is_xml_path(path)
+    }
+}

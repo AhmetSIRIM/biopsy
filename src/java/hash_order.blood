@@ -1,0 +1,13 @@
+namespace biopsy.java
+
+/// The order in which a Java `HashMap` or `HashSet` lists its keys, as positions in `keys`. The
+/// keys are given in the order they were added, each one once.
+pub fn hash_order(keys: [str]) -> Vec<u32> {
+    let map = HashMapOrder.new()
+    for key in keys {
+        map.add(string_hash(std.bytes.of_str(key)), { a, b =>
+            compare(std.bytes.of_str(keys[a.to_u64()]), std.bytes.of_str(keys[b.to_u64()])) is .Less
+        })
+    }
+    map.keys()
+}

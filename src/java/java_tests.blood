@@ -49,3 +49,10 @@ test "strings are hashed and compared in UTF-16 units" {
     }
     assert compare([0xC0, 0x80], [1]) is .Less
 }
+
+test "texts come in the order of a Java HashMap" {
+    let keys: [str; 7] = ["alpha2", "beta5", "zeta1", "zeta6", "com.foo3", "com.bar4", "org.x7"]
+    let sorted = [keys[i.to_u64()].clone() for i in hash_order(keys)]
+    assert sorted == ["com.bar4", "beta5", "org.x7", "alpha2", "zeta6", "com.foo3", "zeta1"]
+    assert string_hash(std.bytes.of_str("a.b.é😀")) == 0x5f53c0b3
+}
