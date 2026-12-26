@@ -1,0 +1,11 @@
+# Names for classes that every app uses, so that the comparison covers the proguard options.
+example.Text -> java.lang.String:
+    int size() -> length
+    1:4:example.Text stripped():10:13 -> trim
+    boolean same(example.Thing) -> equals
+example.Thing -> java.lang.Object:
+    void <init>() -> <init>
+    2:3:boolean same(example.Thing):7 -> equals
+    int number() -> hashCode
+example.lists.Resizable -> java.util.ArrayList:
+    boolean append(example.Thing) -> add
