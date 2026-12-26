@@ -40,15 +40,19 @@ pub struct Listing {
 
 /// Names in a real app are about as long as the app itself. A small file that repeats long names
 /// very often would fill the memory.
-priv fn longest_text(file: File) -> u64 { std.num.min(16777216 + file.data.len() * 8, 4294967295) }
+const FREE_TEXT: u64 = 16777216
+
+const LONGEST_TEXT: u64 = 4294967295
 
 struct Lister {
     key: std.crypto.SipKey
     effort: Effort
     listing: Listing
     longest_text: u64
-    /// The names of the types, and for each list of parameters its text with brackets.
-    types: Vec<Span>
+    /// The names of the types, none where a type has no valid one. No tool minds as long as nothing
+    /// uses such a type.
+    types: Vec<Option<Span>>
+    /// For each list of parameters its text with brackets.
     protos: Vec<ProtoText>
 }
 
@@ -58,17 +62,19 @@ struct ProtoText {
     parameters: Span
 }
 
-/// Lists one dex file. The hashes of the names are made with `key`.
-pub fn File.list(file: File, key: std.crypto.SipKey) -> Listing fails { biopsy.Failure } {
+/// Lists one of `sharers` dex files in the same bytes. The hashes of the names are made with `key`.
+pub fn File.list(file: File, sharers: u64, key: std.crypto.SipKey) -> Listing fails { biopsy.Failure } {
+    let effort = Effort.for_file(file, sharers)
+    effort.spend(file.types.count + file.protos.count + file.fields.count + file.methods.count + file.classes.count)?
     let lister = Lister {
         key
-        effort: Effort.for_file(file)
+        effort
         listing: Listing {
-            text: std.bytes.Bytes.with_capacity(file.data.len())
+            text: std.bytes.Bytes.with_capacity(file.size)
             classes: []
             members: Vec.with_capacity(file.methods.count + file.fields.count)
         }
-        longest_text: longest_text(file)
+        longest_text: std.num.min(fair_share(file, sharers, FREE_TEXT), LONGEST_TEXT)
         types: Vec.with_capacity(file.types.count)
         protos: Vec.with_capacity(file.protos.count)
     }
@@ -94,11 +100,11 @@ priv fn Lister.push_span(mut lister: Lister, span: Span) {
     lister.listing.text.copy_within(at, span.at, span.len)
 }
 
-/// Appends a type as it is written in Java source, such as `int[]` for `[I`.
-priv fn push_type_name(mut text: std.bytes.Bytes, descriptor: [u8]) fails { biopsy.Failure } {
+/// Appends a type as it is written in Java source, such as `int[]` for `[I`. Says if it is valid.
+priv fn push_type_name(mut text: std.bytes.Bytes, descriptor: [u8]) -> bool {
     let depth: u64 = 0
     while depth < descriptor.len() && descriptor[depth] == '[' { depth += 1 }
-    if depth == descriptor.len() { fail damaged("a type has no name") }
+    if depth == descriptor.len() { return false }
     let start = text.len()
     match descriptor[depth] {
         'B' => text.push_str("byte"),
@@ -112,29 +118,32 @@ priv fn push_type_name(mut text: std.bytes.Bytes, descriptor: [u8]) fails { biop
         'Z' => text.push_str("boolean"),
         'L' => {
             let end = descriptor.find_byte(depth, descriptor.len(), ';')
-            if end == descriptor.len() { fail damaged("the name of a type has no end") }
+            if end == descriptor.len() { return false }
             push_text(mut text, descriptor[depth + 1..end])
             let name = text.slice_mut(start, text.len())
             for byte in mut name {
                 if byte == '/' { byte = '.' }
             }
         }
-        _ => { fail damaged("a type has an unknown form") }
+        _ => { return false }
     }
     for _ in 0..depth { text.push_str("[]") }
+    true
 }
 
 priv fn Lister.name_types(mut lister: Lister, file: File) fails { biopsy.Failure } {
     for i in 0..file.types.count {
         let start = lister.listing.text.len()
-        push_type_name(mut lister.listing.text, file.type_descriptor(i)?)?
-        lister.types.push(lister.span_from(start)?)
+        let is_valid = push_type_name(mut lister.listing.text, file.type_descriptor(i, mut lister.effort)?)
+        let name = lister.span_from(start)?
+        lister.types.push(if is_valid { .Some(name) } else { .None })
     }
 }
 
 priv fn Lister.type_name(lister: Lister, index: u64) -> Span fails { biopsy.Failure } {
     if index >= lister.types.len() { fail damaged("it points to a type that does not exist") }
-    lister.types[index]
+    let .Some(name) = lister.types[index] else { fail damaged("the name of a type is not valid") }
+    name
 }
 
 priv fn Lister.name_protos(mut lister: Lister, file: File) fails { biopsy.Failure } {
@@ -181,7 +190,7 @@ priv fn Lister.add_field(
     let start = lister.listing.text.len()
     lister.push_span(value_type)
     lister.listing.text.push_byte(' ')
-    push_text(mut lister.listing.text, file.string(field.name)?)
+    push_text(mut lister.listing.text, file.string(field.name, mut lister.effort)?)
     lister.push_member(start, false, defined, size)?
 }
 
@@ -197,7 +206,7 @@ priv fn Lister.add_method(
     let proto = lister.protos[method.proto]
     let return_type = lister.type_name(proto.return_type)?
     let start = lister.listing.text.len()
-    let name = file.string(method.name)?
+    let name = file.string(method.name, mut lister.effort)?
     if !is_constructor(name, lister.listing.text.view_range(return_type.at, return_type.at + return_type.len)) {
         lister.push_span(return_type)
         lister.listing.text.push_byte(' ')
@@ -258,6 +267,8 @@ priv fn Lister.add_class(
         let field_count = counts.static_fields + counts.instance_fields
         let last = first_member + field_count + counts.direct_methods + counts.virtual_methods
         if last > file.fields.count + file.methods.count { fail damaged("it declares a member more than once") }
+        // The fields are read twice.
+        lister.effort.spend(last - first_member + field_count)?
         let fields = c
         for _ in 0..field_count { let _ = c.field(0)? }
         size += lister.add_declared_methods(file, mut c, class, counts.direct_methods, mut declared_methods)?
@@ -349,7 +360,7 @@ priv fn Lister.add_references(
         next[i] = first[class]
         first[class] = i.to_u32()
     }
-    for class in classes_in_order(file, classes, declared)? {
+    for class in lister.classes_in_order(file, classes, declared)? {
         let first_member = lister.listing.members.len()
         let index = first[class]
         while index != NONE {
@@ -370,7 +381,12 @@ priv fn Lister.add_references(
 
 /// The classes that still have members once the declared ones are taken out, in the order of the
 /// hash map that apkanalyzer keeps them in. `classes` holds the class of each member.
-priv fn classes_in_order(file: File, classes: [u32], declared: Declared) -> Vec<u64> fails { biopsy.Failure } {
+priv fn Lister.classes_in_order(
+    mut lister: Lister,
+    file: File,
+    classes: [u32],
+    declared: Declared,
+) -> Vec<u64> fails { biopsy.Failure } {
     let map = biopsy.java.HashMapOrder.new()
     let used: Vec<u32> = []
     let numbers: Vec<u32> = Vec.filled(file.types.count, NONE)
@@ -380,9 +396,10 @@ priv fn classes_in_order(file: File, classes: [u32], declared: Declared) -> Vec<
         if numbers[class] != NONE { continue }
         numbers[class] = used.len().to_u32()
         used.push(class)
-        map.add(biopsy.java.string_hash(file.type_descriptor(class.to_u64())?)) { a, b =>
-            type_comes_before(file, used[a], used[b])
-        }
+        let hash = biopsy.java.string_hash(file.type_descriptor(class.to_u64(), mut lister.effort)?)
+        map.add(hash) { a, b => file.is_type_before(used[a], used[b], mut lister.effort) }
+        // A comparison that fails leaves nothing.
+        lister.effort.spend(1)?
     }
     for member in declared.order {
         let class = classes[member]
@@ -392,11 +409,15 @@ priv fn classes_in_order(file: File, classes: [u32], declared: Declared) -> Vec<
     [used[number].to_u64() for number in map.keys()]
 }
 
-priv fn type_comes_before(file: File, a: u32, b: u32) -> bool {
-    let first = try file.type_descriptor(a.to_u64())
-    let second = try file.type_descriptor(b.to_u64())
+/// Without effort left the answer does not count any more.
+priv fn File.is_type_before(file: File, a: u32, b: u32, mut effort: Effort) -> bool {
+    let first = try file.type_descriptor(a.to_u64(), mut effort)
+    let second = try file.type_descriptor(b.to_u64(), mut effort)
     match (first, second) {
-        (.Ok(x), .Ok(y)) => biopsy.java.comes_before(x, y),
-        _ => false
+        (.Ok(x), .Ok(y)) => biopsy.java.compare(x, y) is .Less,
+        _ => {
+            effort.left = 0
+            false
+        }
     }
 }

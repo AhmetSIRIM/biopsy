@@ -32,14 +32,14 @@ pub fn string_hash(text: [u8]) -> u32 {
 @inline
 priv fn low_bits(byte: u8) -> u32 { byte.to_u32() & 63 }
 
-/// Says if `a` comes before `b` in Java's order of strings, which compares UTF-16 units. Both have
-/// the same form: UTF-8, or that of dex files.
-pub fn comes_before(a: [u8], b: [u8]) -> bool {
+/// Java's order of strings, which compares UTF-16 units. Both texts have the same form: UTF-8, or
+/// that of dex files.
+pub fn compare(a: [u8], b: [u8]) -> Ordering {
     let shorter = std.num.min(a.len(), b.len())
     for i in 0..shorter {
-        if a[i] != b[i] { return unit_rank(a[i]) < unit_rank(b[i]) }
+        if a[i] != b[i] { return unit_rank(a[i]).cmp(unit_rank(b[i])) }
     }
-    a.len() < b.len()
+    a.len().cmp(b.len())
 }
 
 /// Surrogate halves lie below the last characters of 16 bits, and dex files write a zero as two

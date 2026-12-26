@@ -12,7 +12,7 @@ priv fn sample_key(number: u64, blocks: u64) -> Vec<u8> {
 priv fn sample_order(blocks: u64, count: u64, removed: u64) -> Vec<u32> {
     let keys = [sample_key(i * 7919 % 100003, blocks) for i in 0..count]
     let map = HashMapOrder.new()
-    for key in keys { map.add(string_hash(key)) { a, b => comes_before(keys[a], keys[b]) } }
+    for key in keys { map.add(string_hash(key)) { a, b => compare(keys[a], keys[b]) is .Less } }
     for i in 0..removed { map.remove((i * 31 % count).to_u32()) }
     map.keys()
 }
@@ -43,9 +43,9 @@ test "strings are hashed and compared in UTF-16 units" {
     let dex_form: [u8] = [76, 0xC3, 0xA9, 47, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 59]
     assert string_hash("L\u{e9}/\u{1F600};") == 2447355974
     assert string_hash(dex_form) == 2447355974
-    assert comes_before("a", "b") && !comes_before("b", "a") && !comes_before("a", "a")
-    assert comes_before("a", "ab") && comes_before("Z", "a") && comes_before("z", "\u{e9}")
-    assert comes_before("\u{D7FF}", "\u{1F600}") && comes_before("\u{1F600}", "\u{FFEE}")
-    assert comes_before("\u{1F600}", "\u{1F601}") && comes_before("\u{1F600}", "\u{10FFFF}")
-    assert comes_before([0xC0, 0x80], [1])
+    let sorted = ["\0", "Z", "a", "ab", "z", "\u{e9}", "\u{D7FF}", "\u{1F600}", "\u{1F601}", "\u{10FFFF}", "\u{FFEE}"]
+    for i in 0..sorted.len() {
+        for j in 0..sorted.len() { assert compare(sorted[i], sorted[j]) == i.cmp(j) }
+    }
+    assert compare([0xC0, 0x80], [1]) is .Less
 }

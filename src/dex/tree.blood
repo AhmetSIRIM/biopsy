@@ -143,16 +143,16 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     tree.child(parent, .Class, text, Span { at, len: end - at })
 }
 
-/// Reads the dex files of an APK, several at once, into one tree.
+/// Reads the dex files found in an APK, several at once, into one tree.
 pub fn PackageTree.read(
     data: [u8],
-    files: [DexFile],
+    found: DexFiles,
 ) -> PackageTree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
     let key = try { std.crypto.SipKey.random()? } catch {
         std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
     }
     let tree = PackageTree.new(key)
-    let listings = std.tasks.par_map_dynamic(files, 1) { dex => try dex.list(data, key) }
+    let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, key) }
     for listing in move listings {
         match move listing {
             .Ok(l) => tree.add(move l)?,

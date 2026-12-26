@@ -8,6 +8,8 @@ const HEADER_SIZE: u64 = 112
 /// From this version on several dex files can share one file, and the header says where it lies.
 const FIRST_WITH_CONTAINER: u64 = 41
 
+const LARGEST_NUMBER: u32 = 0x7FFFFFFF
+
 const LITTLE_ENDIAN: u32 = 0x12345678
 
 /// No name in a real app comes near this length. It keeps a damaged file from being searched over
@@ -31,8 +33,8 @@ pub struct File {
     pub fields: Table
     pub methods: Table
     pub classes: Table
-    /// Where the next dex file begins if several share the bytes.
-    pub end: u64
+    /// The bytes of this file alone. Several dex files can share `data`.
+    pub size: u64
 }
 
 /// An entry of the list of fields.
@@ -71,12 +73,23 @@ pub fn version_of(data: [u8]) -> Option<u64> {
     .Some(version)
 }
 
+/// Checks a header for what makes apkanalyzer refuse a dex file of `len` bytes.
+fn check_header(data: [u8], at: u64, len: u64) fails { biopsy.Failure } {
+    // The size of the file, then the place of the map and the count and place of every list.
+    if u32_at(data, at + 32)? > LARGEST_NUMBER { fail damaged("its size is wrong") }
+    for i in 13..26 {
+        if u32_at(data, at + i * 4)? > LARGEST_NUMBER { fail damaged("a number in its header is too large") }
+    }
+    if u32_at(data, at + 52)?.to_u64() + 4 > len { fail damaged("its end is missing") }
+}
+
 /// Opens the dex file whose header lies at `at`. Its offsets count from the start of `data`.
 pub fn File.open(data: [u8], at: u64) -> File fails { biopsy.Failure } {
     let .Some(version) = version_of(data) else { fail damaged("its first bytes are unknown") }
     if data.len() < HEADER_SIZE || at > data.len() - HEADER_SIZE { fail damaged("its header is cut off") }
     let base: u64 = if version >= FIRST_WITH_CONTAINER { u32_at(data, at + HEADER_SIZE + 4)?.to_u64() } else { 0 }
     if base != at { fail damaged("it holds other data after its end") }
+    check_header(data, at, data.len())?
     let size = u32_at(data, at + 32)?.to_u64()
     if size < HEADER_SIZE { fail damaged("its size is wrong") }
     File {
@@ -87,7 +100,7 @@ pub fn File.open(data: [u8], at: u64) -> File fails { biopsy.Failure } {
         fields: table_at(data, at + 80, 8)?
         methods: table_at(data, at + 88, 8)?
         classes: table_at(data, at + 96, 32)?
-        end: at + size
+        size: std.num.min(size, data.len() - at)
     }
 }
 
@@ -125,19 +138,20 @@ pub fn File.cursor(file: File, at: u64) -> Cursor fails { biopsy.Failure } {
 }
 
 /// The bytes of a string as the file stores them, which is not quite UTF-8: see [push_text].
-pub fn File.string(file: File, index: u64) -> [u8] fails { biopsy.Failure } {
+pub fn File.string(file: File, index: u64, mut effort: Effort) -> [u8] fails { biopsy.Failure } {
     let at = u32_at(file.data, file.strings.item(index)?)?.to_u64()
     let cursor = file.cursor(at)?
     let _ = cursor.uleb()?
     let limit = std.num.min(file.data.len(), cursor.at + LONGEST_NAME + 1)
     let end = file.data.find_byte(cursor.at, limit, 0)
+    effort.spend(end - cursor.at)?
     if end == limit { fail damaged("a string has no end") }
     file.data[cursor.at..end]
 }
 
 /// The descriptor of a type, such as `Ljava/lang/String;` or `[I`.
-pub fn File.type_descriptor(file: File, index: u64) -> [u8] fails { biopsy.Failure } {
-    file.string(u32_at(file.data, file.types.item(index)?)?.to_u64())?
+pub fn File.type_descriptor(file: File, index: u64, mut effort: Effort) -> [u8] fails { biopsy.Failure } {
+    file.string(u32_at(file.data, file.types.item(index)?)?.to_u64(), mut effort)?
 }
 
 @inline

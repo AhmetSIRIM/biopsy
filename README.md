@@ -49,7 +49,11 @@ Different on purpose:
   read. The same goes for an archive inside it, which apkanalyzer then shows with an error line. The
   sizes of such files can differ.
 - An APK with encrypted entries or unknown packing methods can still be listed.
-- An entry that cannot be unpacked does not stop the `dex` commands, unless it is called `.dex`.
+- An entry that cannot be unpacked does not stop the `dex` commands, unless its name ends in `.dex`.
+- `dex list` and `dex references` read only the start of a dex file that has an entry of its own, so
+  damage behind it goes unnoticed.
+- `dex packages` refuses types with impossible names, very long names, very many packages inside each
+  other, and files that share their parts far too often. Small files could take endless work.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 

@@ -30,6 +30,8 @@ priv struct SampleDex {
     classes: Vec<SampleClass> = []
     fields: Vec<SampleField> = []
     methods: Vec<SampleMethod> = []
+    /// Written in the version that lets several dex files share their bytes.
+    shares: bool = false
 }
 
 priv fn number_of(mut names: Vec<str>, name: str) -> u32 {
@@ -42,8 +44,11 @@ priv fn put_u32(mut out: Vec<u8>, at: u64, value: u64) {
     for i in 0..4 { out[at + i] = ((value >> (i * 8)) & 255).to_u8() }
 }
 
-/// Writes a dex file. All names in it are shorter than 128 bytes, all numbers below 128.
-priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> {
+/// Writes a dex file. All numbers in it are below 128.
+priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> { dex.write_behind([]) }
+
+/// Writes a dex file behind others that share their bytes with it.
+priv fn SampleDex.write_behind(dex: SampleDex, before: [u8]) -> Vec<u8> {
     let types: Vec<str> = []
     for class in dex.classes { let _ = number_of(mut types, class.name) }
     for field in dex.fields {
@@ -62,23 +67,26 @@ priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> {
     let counts = [strings.len(), types.len(), dex.methods.len(), dex.fields.len(), dex.methods.len(), dex.classes.len()]
     let item_sizes: [u64; 6] = [4, 4, 12, 8, 8, 32]
     let starts: Vec<u64> = []
-    let at: u64 = 112
+    let header_at = before.len()
+    let at = header_at + 120
     for i in 0..6 {
         starts.push(at)
         at += counts[i] * item_sizes[i]
     }
-    let out: Vec<u8> = Vec.filled(at, 0)
-    put_u32(mut out, 0, 0x0A786564)
-    put_u32(mut out, 4, 0x00353330)
+    let out = before.to_vec()
+    while out.len() < at { out.push(0) }
+    put_u32(mut out, header_at, 0x0A786564)
+    put_u32(mut out, header_at + 4, if dex.shares { 0x00313430 } else { 0x00353330 })
+    put_u32(mut out, header_at + 116, header_at)
     for i in 0..6 {
-        put_u32(mut out, 56 + i * 8, counts[i])
-        put_u32(mut out, 60 + i * 8, starts[i])
+        put_u32(mut out, header_at + 56 + i * 8, counts[i])
+        put_u32(mut out, header_at + 60 + i * 8, starts[i])
     }
-    put_u32(mut out, 36, 112)
-    put_u32(mut out, 40, 0x12345678)
+    put_u32(mut out, header_at + 36, 120)
+    put_u32(mut out, header_at + 40, 0x12345678)
     for i in 0..strings.len() {
         put_u32(mut out, starts[0] + i * 4, out.len())
-        out.push(strings[i].len().to_u8())
+        out.push(std.num.min(strings[i].len(), 127).to_u8())
         out.push_bytes(strings[i])
         out.push(0)
     }
@@ -156,10 +164,10 @@ priv fn SampleDex.write(dex: SampleDex) -> Vec<u8> {
     }
     // The map: a list of all parts, left empty.
     while out.len() % 4 != 0 { out.push(0) }
-    put_u32(mut out, 52, out.len())
+    put_u32(mut out, header_at + 52, out.len())
     out.push_u32_le(0)
-    let size = out.len()
-    put_u32(mut out, 32, size)
+    let size = out.len() - header_at
+    put_u32(mut out, header_at + 32, size)
     out
 }
 
@@ -230,8 +238,9 @@ priv fn rows(
     names: [str],
     defined_only: bool,
 ) -> str needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
-    let files = select_dex_files(find_dex_files(data, "sample.dex")?, names)?
-    let tree = PackageTree.read(data, files)?
+    let found = find_dex_files(data, "sample.dex")?
+    found.select(names)?
+    let tree = PackageTree.read(data, found)?
     let walk = tree.walk(defined_only)
     let out = std.bytes.Bytes.new()
     while walk.next(tree) is .Some(node) {
@@ -323,12 +332,116 @@ test "a dex file may be empty" {
 test "dex files are found by their content and sorted by name" {
     let data = apk()
     let found = find_dex_files(data, "sample.apk")?
-    let listed = [(std.text.from_utf8_lossy(dex.name), dex.method_count) for dex in found]
+    let listed = [(std.text.from_utf8_lossy(dex.name), dex.method_count) for dex in found.files]
     assert listed == [("assets/plugin.bin", 1), ("classes.dex", 5), ("classes2.dex", 1)]
-    let selected = select_dex_files(found.clone(), ["classes2.dex", "classes.dex"])?
-    assert selected.len() == 2 && selected[0].name == b"classes2.dex"
-    assert (try select_dex_files(found.clone(), ["classes3.dex"])).is_err()
-    assert (try select_dex_files(found.clone(), ["classes.dex", "classes.dex"])).is_err()
+    assert (try found.select(["classes3.dex"])).is_err()
+    assert (try found.select(["classes.dex", "classes.dex"])).is_err()
+    found.select(["classes2.dex", "classes.dex"])?
+    assert found.files.len() == 2 && found.files[0].name == b"classes2.dex"
+}
+
+test "a file that begins like a dex file but is an APK is read as an APK" {
+    let data = first_dex()
+    data.push_bytes(apk())
+    assert find_dex_files(data, "sample.apk")?.files.len() == 3
+}
+
+test "dex files that share an entry are numbered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = SampleDex { shares: true, methods: [SampleMethod { class: "LA;", name: "a" }] }.write()
+        let both = SampleDex { shares: true, methods: [SampleMethod { class: "LB;", name: "b" }] }.write_behind(first)
+        for deflated in [false, true] {
+            let data = biopsy.archive.zip([
+                biopsy.archive.Sample { name: "classes.dex", content: both.clone(), deflated }
+            ])
+            let names = [std.text.from_utf8_lossy(dex.name) for dex in find_dex_files(data, "sample.apk")?.files]
+            assert names == ["classes.dex", "classes.dex/2"]
+            assert rows(data, ["classes.dex/2"], false)? == """
+                Pr 0 1 8 <TOTAL>
+                Cr 0 1 8 B
+                Mr 0 1 8 B void b()
+
+                """
+            assert rows(data, [], false)?.contains("A void a()")
+        }
+    }
+}
+
+test "a dex file that is cut off is refused" {
+    let whole = first_dex()
+    for len in [112u64, 200, whole.len() - 1] {
+        let data = biopsy.archive.zip([biopsy.archive.Sample { name: "classes.dex", content: whole[..len].to_vec() }])
+        assert (try find_dex_files(data, "sample.apk")).is_err()
+    }
+}
+
+/// A dex file that uses one method.
+priv fn with_method(class: str, name: str) -> Vec<u8> {
+    SampleDex { methods: [SampleMethod { class: class.clone(), name: name.clone() }] }.write()
+}
+
+priv fn is_refused(data: [u8]) -> bool needs { std.sys.Random, std.tasks.Tasks } {
+    let listed: Option<str> = try rows(data, [], false)
+    listed.is_none()
+}
+
+test "there are limits for names, packages and values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !is_refused(with_method("LA;", "a".repeat(65535)))
+        assert is_refused(with_method("LA;", "a".repeat(65536)))
+        assert !is_refused(with_method("L${"a/".repeat(1000)}b;", "c"))
+        assert is_refused(with_method("L${"a/".repeat(1001)}b;", "c"))
+        for depth in [99u64, 100] {
+            // Arrays with one value each around a null.
+            let values: Vec<u8> = [1]
+            for _ in 0..depth { values.push_bytes([0x1c, 1]) }
+            values.push(0x1e)
+            let data = SampleDex {
+                classes: [SampleClass { name: "LA;", static_fields: [0], values }]
+                fields: [SampleField { class: "LA;", name: "a" }]
+            }.write()
+            assert is_refused(data) == (depth == 100)
+        }
+    }
+}
+
+test "a type without a valid name matters only if it is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = SampleDex {
+            methods: [SampleMethod { class: "LA;", name: "a" }, SampleMethod { class: "LA;", name: "b", result: "X" }]
+        }.write()
+        assert is_refused(data)
+        // Without the second method nothing uses the type.
+        put_u32(mut data, 72, 1)
+        put_u32(mut data, 88, 1)
+        assert !is_refused(data)
+    }
+}
+
+test "parts that are shared too often are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dex = SampleDex {}
+        for i in 0..100 { dex.classes.push(SampleClass { name: "L$i;" }) }
+        // The same member again and again: it counts once, but it has to be read each time.
+        dex.classes[0].static_fields = Vec.filled(127, 0)
+        dex.classes[0].instance_fields = Vec.filled(127, 0)
+        dex.classes[0].methods = Vec.filled(127, 0)
+        for _ in 0..800 { dex.fields.push(SampleField { class: "L1;", name: "a", value_type: "L2;" }) }
+        dex.methods.push(SampleMethod { class: "L1;", name: "a" })
+        let data = dex.write()
+        let classes_at = File.open(data, 0)?.classes.at
+        let members_at = u32_at(data, classes_at + 24)?.to_u64()
+        for i in 1..100 { put_u32(mut data, classes_at + i * 32 + 24, members_at) }
+        assert !is_refused(data)
+
+        // One of very many small dex files in the same bytes may do less.
+        put_u32(mut data, 32, 120)
+        let file = File.open(data, 0)?
+        let key = std.crypto.SipKey.random()?
+        assert (try file.list(1, key)).is_ok()
+        let error = (try file.list(1000000, key)).err()
+        assert error is .Some(e) && e.message.contains("shared too often")
+    }
 }
 
 test "damaged dex files are refused or read, but never crash" (seed: u64) {
