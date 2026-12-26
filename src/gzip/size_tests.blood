@@ -44,6 +44,16 @@ test "an input searched in several stretches has the size of zlib" {
     }
 }
 
+test "the last bytes do not match the first string of a moved window" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(65535, 256)
+        for i in 0..100 { data[65274 + i] = data[32768 + i] }
+        assert size(data) == 65515
+        data.push_bytes(noise(400, 256))
+        assert size(data) == 65920
+    }
+}
+
 test "a file read in pieces has the size of the whole" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let data = noise(1200000, 9)

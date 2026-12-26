@@ -144,6 +144,12 @@ priv fn Search.longest_match(mut s: Search, data: [u8], origin: u64, first: u64,
     best
 }
 
+/// Whether zlib has just lost sight of `found`. Near the end of the input it moves its window as
+/// soon as it can, and the first string in the moved window counts as none.
+priv fn forgotten(found: u64, at: u64, end: u64) -> bool {
+    found & WINDOW_MASK == 0 && at - found == MAX_DISTANCE && end - at < MAX_MATCH + MIN_MATCH + 1
+}
+
 /// Searches from `start` to `stop`, and `overlap` bytes further to leave marks there. `data` begins
 /// with byte `origin` of the input, holds the window before `start`, and ends with the input or
 /// at least a longest match and a minimal one after the last byte searched.
@@ -181,7 +187,7 @@ fn search(data: [u8], origin: u64, start: Place, stop: u64, overlap: u64) -> Str
         let previous_len = match_len
         let previous_start = s.match_start
         match_len = 2
-        if found != 0 && previous_len < MAX_MATCH && s.at - found <= MAX_DISTANCE {
+        if found != 0 && previous_len < MAX_MATCH && s.at - found <= MAX_DISTANCE && !forgotten(found, s.at, end) {
             match_len = s.longest_match(data, origin, found, previous_len, end)
             if match_len == MIN_MATCH && s.at - s.match_start > TOO_FAR { match_len = 2 }
         }
