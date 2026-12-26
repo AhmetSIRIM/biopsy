@@ -1,0 +1,210 @@
+namespace biopsy.gzip
+
+const WINDOW: u64 = 32768
+const WINDOW_MASK: u64 = 32767
+const MIN_MATCH: u64 = 3
+const MAX_MATCH: u64 = 258
+const MAX_DISTANCE: u64 = 32506
+
+/// Matches of the shortest length are dropped when they are further away than this.
+const TOO_FAR: u64 = 4096
+
+/// How hard zlib searches at level 9.
+const GOOD_MATCH: u64 = 32
+const MAX_CHAIN: u64 = 4096
+
+/// Neighbours looked at one by one before the search starts to skip.
+const NEAR_CANDIDATES: u64 = 4
+
+/// Marks a symbol that is a match. Its length and distance lie below.
+const MATCH_FLAG: u32 = 0x80000000
+
+/// Where a search stands. Together with the bytes before `at` this decides all that follows.
+@derive(Copy)
+struct Place {
+    at: u64
+    match_start: u64 = 0
+    match_len: u64 = 2
+    /// Whether the byte before `at` waits to become a literal or the start of a match.
+    pending: bool = false
+}
+
+/// A place without a match in progress, and how many symbols came before it.
+@derive(Copy)
+struct Mark {
+    at: u64
+    pending: bool
+    symbols: u64
+}
+
+/// The symbols of a stretch of the input.
+struct Stretch {
+    symbols: Vec<u32> = []
+    /// The places right after the start and right after the end that was asked for.
+    first_marks: Vec<Mark> = []
+    last_marks: Vec<Mark> = []
+    end: Place
+}
+
+/// Finds the matches that zlib finds at level 9. It follows zlib step by step, because the size
+/// is compared with one that zlib produced.
+struct Search {
+    head: Vec<u32>
+    previous: Vec<u32>
+    /// How many strings each hash has had, and which of them the one at a position was. This
+    /// tells how many candidates zlib would have tried before a given one.
+    seen: Vec<u32>
+    rank: Vec<u32>
+    at: u64
+    match_start: u64
+}
+
+@inline
+priv fn hash_at(data: [u8], i: u64) -> u64 {
+    ((data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()) & 32767
+}
+
+/// Records the string at `at` and returns the last position with the same hash, `0` for none.
+@inline
+priv fn Search.insert(mut s: Search, data: [u8], origin: u64, at: u64) -> u64 {
+    let hash = hash_at(data, at - origin)
+    s.seen[hash] = s.seen[hash].wrapping_add(1)
+    s.rank[at & WINDOW_MASK] = s.seen[hash]
+    let found = s.head[hash]
+    s.previous[at & WINDOW_MASK] = found
+    s.head[hash] = at.to_u32()
+    found.to_u64()
+}
+
+/// Returns the length of the longest match at `s.at` and leaves its place in `s.match_start`. A
+/// match no longer than `floor` leaves both as they are.
+///
+/// zlib tries every earlier string with the same first three bytes. A longer match also has to
+/// share every later group of three bytes, so this follows the group that is rarest and skips
+/// the rest. The match found is the same.
+priv fn Search.longest_match(mut s: Search, data: [u8], origin: u64, first: u64, floor: u64, end: u64) -> u64 {
+    let at = s.at
+    let limit = std.num.min(MAX_MATCH, end - at)
+    if floor >= limit { return limit }
+    let here = data[at - origin..at - origin + limit]
+    let oldest = if at > MAX_DISTANCE { at - MAX_DISTANCE } else { 0 }
+    let most: u32 = if floor >= GOOD_MATCH { (MAX_CHAIN / 4).to_u32() } else { MAX_CHAIN.to_u32() }
+    let first_rank = s.rank[first & WINDOW_MASK]
+    let best = floor
+    // Candidates are the entries of one chain, each moved back by `shift`.
+    let shift: u64 = 0
+    let link = first
+    let tried: u64 = 0
+    let skipping = false
+    let last = here[best]
+    let before_last = here[best - 1]
+    while true {
+        let candidate = link - shift
+        let i = candidate - origin
+        if data[i + best] == last && data[i + best - 1] == before_last {
+            let len = std.bytes.common_prefix_len(here, data[i..i + limit])
+            if len > best {
+                if first_rank.wrapping_sub(s.rank[candidate & WINDOW_MASK]) >= most { break }
+                s.match_start = candidate
+                best = len
+                if len >= limit { break }
+                last = here[best]
+                before_last = here[best - 1]
+                // The candidate shares its groups with this string, so their chains go on from it.
+                skipping = true
+                let furthest = std.num.min(best - 3, at - candidate)
+                shift = 0
+                link = s.previous[candidate & WINDOW_MASK].to_u64()
+                for k in 1..furthest + 1 {
+                    let next = s.previous[(candidate + k) & WINDOW_MASK].to_u64()
+                    if next < link + k - shift {
+                        link = next
+                        shift = k
+                    }
+                }
+                if link <= oldest + shift { break }
+                continue
+            }
+        }
+        link = s.previous[link & WINDOW_MASK].to_u64()
+        tried += 1
+        if !skipping && tried >= NEAR_CANDIDATES && at - candidate >= best {
+            skipping = true
+            for k in 1..best - 1 {
+                let next = s.head[hash_at(here, k)].to_u64()
+                while next >= candidate + k { next = s.previous[next & WINDOW_MASK].to_u64() }
+                if next + shift < link + k {
+                    link = next
+                    shift = k
+                }
+            }
+        }
+        if link <= oldest + shift { break }
+    }
+    best
+}
+
+/// Searches from `start` to `stop`, and `overlap` bytes further to leave marks there. `data` begins
+/// with byte `origin` of the input, holds the window before `start`, and ends with the input or
+/// at least a longest match and a minimal one after the last byte searched.
+fn search(data: [u8], origin: u64, start: Place, stop: u64, overlap: u64) -> Stretch {
+    let s = Search {
+        head: Vec.filled(32768, 0)
+        previous: Vec.filled(WINDOW, 0)
+        seen: Vec.filled(32768, 0)
+        rank: Vec.filled(WINDOW, 0)
+        at: start.at
+        match_start: start.match_start
+    }
+    let end = origin + data.len()
+    let known = std.num.max(origin, if start.at > WINDOW { start.at - WINDOW } else { 0 })
+    while known < start.at && known + MIN_MATCH <= end {
+        let _ = s.insert(data, origin, known)
+        known += 1
+    }
+    let symbols: Vec<u32> = Vec.with_capacity(stop - start.at)
+    let first_marks: Vec<Mark> = []
+    let last_marks: Vec<Mark> = []
+    let match_len = start.match_len
+    let pending = start.pending
+    let last = std.num.min(stop + overlap, end)
+    while s.at < last {
+        if match_len == 2 {
+            if s.at >= stop {
+                last_marks.push(Mark { at: s.at, pending, symbols: symbols.len() })
+            } else if s.at < start.at + overlap {
+                first_marks.push(Mark { at: s.at, pending, symbols: symbols.len() })
+            }
+        }
+        let found: u64 = 0
+        if s.at + MIN_MATCH <= end { found = s.insert(data, origin, s.at) }
+        let previous_len = match_len
+        let previous_start = s.match_start
+        match_len = 2
+        if found != 0 && previous_len < MAX_MATCH && s.at - found <= MAX_DISTANCE {
+            match_len = s.longest_match(data, origin, found, previous_len, end)
+            if match_len == MIN_MATCH && s.at - s.match_start > TOO_FAR { match_len = 2 }
+        }
+        if previous_len >= MIN_MATCH && match_len <= previous_len {
+            let distance = s.at - 1 - previous_start
+            symbols.push(MATCH_FLAG | ((previous_len - MIN_MATCH) << 16).to_u32() | distance.to_u32())
+            let after = s.at - 1 + previous_len
+            s.at += 1
+            while s.at < after {
+                if s.at + MIN_MATCH <= end { let _ = s.insert(data, origin, s.at) }
+                s.at += 1
+            }
+            pending = false
+            match_len = 2
+        } else {
+            if pending { symbols.push(data[s.at - 1 - origin].to_u32()) }
+            pending = true
+            s.at += 1
+        }
+    }
+    if s.at == end && pending {
+        symbols.push(data[s.at - 1 - origin].to_u32())
+        pending = false
+    }
+    Stretch { symbols, first_marks, last_marks, end: Place { at: s.at, match_start: s.match_start, match_len, pending } }
+}

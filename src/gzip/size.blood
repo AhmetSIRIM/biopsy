@@ -1,112 +1,50 @@
 namespace biopsy.gzip
 
-const WINDOW: u64 = 32768
-const WINDOW_MASK: u64 = 32767
-const MIN_MATCH: u64 = 3
-const MAX_MATCH: u64 = 258
-const MIN_LOOKAHEAD: u64 = 262
-const MAX_DISTANCE: u64 = 32506
-
-/// Matches of the shortest length are dropped when they are further away than this.
-const TOO_FAR: u64 = 4096
-
-/// How hard zlib searches at level 9.
-const GOOD_MATCH: u64 = 32
-const MAX_CHAIN: u64 = 4096
-
 /// Symbols after which zlib closes a block.
 const BLOCK_SYMBOLS: u64 = 16383
 
 const HEADER_AND_TRAILER: u64 = 18
 
-const CHUNK: u64 = 1048576
+/// Bytes that one core searches at a time.
+const STRETCH: u64 = 524288
+
+/// Two searches that start in different places nearly always agree after a few symbols.
+const OVERLAP: u64 = 2048
+
+/// What a search reads beyond its last byte.
+const LOOKAHEAD: u64 = 262
 
 /// Positions are kept in 32 bits, and no APK can be larger either.
 pub const MAX_INPUT: u64 = 4294967295
 
-/// Counts the bytes that zlib would write at level 9, without writing them. The search for
-/// matches, the choice of block type and the trees follow zlib step by step, because the size is
-/// compared with one that zlib produced.
+/// Counts the bits of the blocks that zlib would write for a row of symbols.
 struct Counter {
-    head: Vec<u32>
-    previous: Vec<u32>
     literals: Tree
     distances: Tree
     lengths: Tree
     symbols: u64 = 0
+    block_bytes: u64 = 0
     bits: u64 = 0
-    at: u64 = 0
-    block_start: u64 = 0
-    match_start: u64 = 0
-    match_len: u64 = 2
-    pending: bool = false
 }
 
 fn Counter.new() -> Counter {
-    Counter {
-        head: Vec.filled(32768, 0)
-        previous: Vec.filled(WINDOW, 0)
-        literals: Tree.new(.Literals)
-        distances: Tree.new(.Distances)
-        lengths: Tree.new(.Lengths)
-    }
+    Counter { literals: Tree.new(.Literals), distances: Tree.new(.Distances), lengths: Tree.new(.Lengths) }
 }
 
-/// Records the string at `at` and returns the last position with the same hash, `0` for none.
-@inline
-priv fn Counter.insert(mut c: Counter, data: [u8], origin: u64, at: u64) -> u64 {
-    let i = at - origin
-    let hash = ((data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()) & 32767
-    let found = c.head[hash]
-    c.previous[at & WINDOW_MASK] = found
-    c.head[hash] = at.to_u32()
-    found.to_u64()
-}
-
-/// Returns the length of the longest match at `c.at` and leaves its place in `c.match_start`. A
-/// match no longer than `floor` leaves both as they are.
-priv fn Counter.longest_match(mut c: Counter, data: [u8], origin: u64, first: u64, floor: u64, end: u64) -> u64 {
-    let limit = std.num.min(MAX_MATCH, end - c.at)
-    if floor >= limit { return limit }
-    let best = floor
-    let here = data[c.at - origin..c.at - origin + limit]
-    let oldest = if c.at > MAX_DISTANCE { c.at - MAX_DISTANCE } else { 0 }
-    let left = if floor >= GOOD_MATCH { MAX_CHAIN / 4 } else { MAX_CHAIN }
-    let candidate = first
-    let last = here[best]
-    let before_last = here[best - 1]
-    while true {
-        let i = candidate - origin
-        if data[i + best] == last && data[i + best - 1] == before_last {
-            let len = std.bytes.common_prefix_len(here, data[i..i + limit])
-            if len > best {
-                c.match_start = candidate
-                best = len
-                if len >= limit { break }
-                last = here[best]
-                before_last = here[best - 1]
-            }
+priv fn Counter.add(mut c: Counter, symbols: [u32]) {
+    for symbol in symbols {
+        if symbol < MATCH_FLAG {
+            c.literals.freq[symbol.to_u64()] += 1
+            c.block_bytes += 1
+        } else {
+            let len = ((symbol >> 16) & 255).to_u64() + MIN_MATCH
+            c.literals.freq[length_code(len)] += 1
+            c.distances.freq[distance_code((symbol & 65535).to_u64())] += 1
+            c.block_bytes += len
         }
-        candidate = c.previous[candidate & WINDOW_MASK].to_u64()
-        left -= 1
-        if candidate <= oldest || left == 0 { break }
+        c.symbols += 1
+        if c.symbols == BLOCK_SYMBOLS { c.end_block() }
     }
-    best
-}
-
-@inline
-priv fn Counter.count_literal(mut c: Counter, byte: u8) -> bool {
-    c.literals.freq[byte.to_u64()] += 1
-    c.symbols += 1
-    c.symbols == BLOCK_SYMBOLS
-}
-
-@inline
-priv fn Counter.count_match(mut c: Counter, distance: u64, len: u64) -> bool {
-    c.literals.freq[length_code(len)] += 1
-    c.distances.freq[distance_code(distance)] += 1
-    c.symbols += 1
-    c.symbols == BLOCK_SYMBOLS
 }
 
 priv fn length_code(len: u64) -> u64 {
@@ -138,7 +76,7 @@ priv fn Counter.end_block(mut c: Counter) {
     let fixed = c.literals.fixed_bits + c.distances.fixed_bits
     let dynamic_bytes = (dynamic + 10) / 8
     let fixed_bytes = (fixed + 10) / 8
-    let stored = c.at - c.block_start
+    let stored = c.block_bytes
     if stored + 4 <= std.num.min(dynamic_bytes, fixed_bytes) {
         c.bits = (c.bits + 3 + 7) / 8 * 8 + 32 + stored * 8
     } else if fixed_bytes <= dynamic_bytes {
@@ -149,74 +87,97 @@ priv fn Counter.end_block(mut c: Counter) {
     c.literals.clear()
     c.distances.clear()
     c.symbols = 0
-    c.block_start = c.at
+    c.block_bytes = 0
 }
 
-/// Reads on in `data`, whose first byte is byte `origin` of the input. Unless `last`, it stops
-/// where a match could reach past the end of `data`.
-priv fn Counter.feed(mut c: Counter, data: [u8], origin: u64, last: bool) {
-    let end = origin + data.len()
-    while c.at < end {
-        let ahead = end - c.at
-        if ahead < MIN_LOOKAHEAD && !last { return }
-        let found: u64 = 0
-        if ahead >= MIN_MATCH { found = c.insert(data, origin, c.at) }
-        let previous_len = c.match_len
-        let previous_start = c.match_start
-        c.match_len = 2
-        if found != 0 && previous_len < MAX_MATCH && c.at - found <= MAX_DISTANCE {
-            c.match_len = c.longest_match(data, origin, found, previous_len, end)
-            if c.match_len == MIN_MATCH && c.at - c.match_start > TOO_FAR { c.match_len = 2 }
-        }
-        if previous_len >= MIN_MATCH && c.match_len <= previous_len {
-            let full = c.count_match(c.at - 1 - previous_start, previous_len)
-            let after = c.at - 1 + previous_len
-            c.at += 1
-            while c.at < after {
-                if c.at + MIN_MATCH <= end { let _ = c.insert(data, origin, c.at) }
-                c.at += 1
-            }
-            c.pending = false
-            c.match_len = 2
-            if full { c.end_block() }
-        } else if c.pending {
-            if c.count_literal(data[c.at - 1 - origin]) { c.end_block() }
-            c.at += 1
+/// Bytes of the whole, once all symbols are added.
+priv fn Counter.finish(mut c: Counter) -> u64 {
+    c.end_block()
+    (c.bits + 7) / 8 + HEADER_AND_TRAILER
+}
+
+/// Finds a place that both searches passed, as the number of symbols each had before it.
+priv fn meeting(before: [Mark], after: [Mark]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < before.len() && k < after.len() {
+        if before[i].at == after[k].at {
+            if before[i].pending == after[k].pending { return .Some((before[i].symbols, after[k].symbols)) }
+            i += 1
+            k += 1
+        } else if before[i].at < after[k].at {
+            i += 1
         } else {
-            c.pending = true
-            c.at += 1
+            k += 1
         }
     }
-    if last {
-        if c.pending {
-            let _ = c.count_literal(data[c.at - 1 - origin])
-            c.pending = false
-        }
-        c.end_block()
+    .None
+}
+
+/// Counts the input from `place` to `stop` and returns where the search stands then. `data` begins
+/// with byte `origin` of the input and reaches far enough around the stretch, see [search].
+///
+/// The stretches are searched at the same time, each as if it were the start of the input. The
+/// symbols of two neighbours are joined at a place that both passed. Without such a place the
+/// second one is searched again from where the first one ended.
+priv fn Counter.add_input(
+    mut c: Counter,
+    data: [u8],
+    origin: u64,
+    place: Place,
+    stop: u64,
+) -> Place needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let start = place.at
+    while start < stop {
+        starts.push(start)
+        start += STRETCH
     }
+    let stretches = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let first = if from == place.at { place } else { Place { at: from } }
+        search(data, origin, first, std.num.min(from + STRETCH, stop), OVERLAP)
+    }
+    let taken: u64 = 0
+    for i in 1..stretches.len() {
+        let previous = i - 1
+        let met = meeting(stretches[previous].last_marks, stretches[i].first_marks)
+        if met is .Some((until, from)) && until >= taken {
+            c.add(stretches[previous].symbols[taken..until])
+            taken = from
+        } else {
+            c.add(stretches[previous].symbols[taken..])
+            taken = 0
+            stretches[i] = search(data, origin, stretches[previous].end, std.num.min(starts[i] + STRETCH, stop), OVERLAP)
+        }
+    }
+    if stretches.len() == 0 { return place }
+    let last = stretches.len() - 1
+    c.add(stretches[last].symbols[taken..])
+    stretches[last].end
 }
 
 /// Bytes of `data` after `gzip -9`.
-pub fn size(data: [u8]) -> u64 {
+pub fn size(data: [u8]) -> u64 needs { std.tasks.Tasks } {
     let c = Counter.new()
-    c.feed(data, 0, true)
-    (c.bits + 7) / 8 + HEADER_AND_TRAILER
+    let _ = c.add_input(data, 0, Place { at: 0 }, data.len())
+    c.finish()
 }
 
-/// Bytes of the file open as `fd` after `gzip -9`, read piece by piece.
-pub fn size_of_file(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Bytes of the file open as `fd` after `gzip -9`. Only a part of it is in memory at a time.
+pub fn size_of_file(fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let len = std.sys.Fs.size(fd)?
+    let part = STRETCH * std.tasks.Tasks.width()
     let c = Counter.new()
-    let piece = std.bytes.Bytes.with_capacity(CHUNK + WINDOW + MIN_LOOKAHEAD * 2)
-    let origin: u64 = 0
-    while true {
-        let read = std.sys.Fs.read_at(fd, origin + piece.len(), CHUNK, mut piece)?
-        c.feed(piece, origin, read == 0)
-        if read == 0 { break }
-        if c.at - origin > WINDOW + 1 {
-            let passed = c.at - origin - WINDOW - 1
-            piece.consume(passed)
-            origin += passed
-        }
+    let place = Place { at: 0 }
+    let data = std.bytes.Bytes.with_capacity(part + WINDOW + OVERLAP * 2 + LOOKAHEAD * 2)
+    while place.at < len {
+        let origin = if place.at > WINDOW { place.at - WINDOW } else { 0 }
+        let stop = std.num.min(place.at + part, len)
+        let until = std.num.min(stop + OVERLAP + LOOKAHEAD * 2, len)
+        data.clear()
+        let read = std.sys.Fs.read_at(fd, origin, until - origin, mut data)?
+        if read < until - origin { fail std.sys.IoError { path: "", kind: .UnexpectedEof } }
+        place = c.add_input(data, origin, place, stop)
     }
-    (c.bits + 7) / 8 + HEADER_AND_TRAILER
+    c.finish()
 }
