@@ -40,17 +40,17 @@ pub fn read_permissions(data: [u8]) -> Vec<str> fails { biopsy.Failure } {
     if whole.kind != XML { fail damaged("the manifest is not binary XML") }
     let document = read_document(data, whole)?
     let ids = AttributeIds {}
-    let depth: u64 = 0
+    let depth: i64 = 0
     let at = document.nodes_at
     while at < document.end {
         let node = read_chunk(data, at)?
         at = node.end()
         match node.kind {
             RESOURCE_IDS => { ids = AttributeIds { at: node.at + node.header, count: (node.len - node.header) / 4 } }
-            ELEMENT_END => { depth = std.num.max(depth, 1) - 1 }
+            ELEMENT_END => { depth -= 1 }
             ELEMENT_START => {
                 depth += 1
-                if depth > 2 { continue }
+                if depth != 1 && depth != 2 { continue }
                 let element = read_element(data, node)?
                 let tag = string_at(mut budget, data, document.pool, element.name)?
                 if depth == 1 && tag != "manifest" { fail damaged("the manifest does not start with <manifest>") }

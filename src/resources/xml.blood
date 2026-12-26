@@ -139,7 +139,7 @@ priv fn XmlPrinter.text(mut p: XmlPrinter, text: [u8]) fails { biopsy.Failure } 
 }
 
 priv fn XmlPrinter.end(mut p: XmlPrinter, name: [u8]) fails { biopsy.Failure } {
-    p.depth = std.num.max(p.depth, 1) - 1
+    p.depth -= 1
     let is_group = name.ends_with(b"Layout") || name == b"PreferenceCategory"
     if p.is_open() && !is_group {
         p.out.push_str(" />")

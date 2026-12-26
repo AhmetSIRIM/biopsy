@@ -178,6 +178,25 @@ test "old apps have permissions that they do not ask for" {
     assert (try permissions([])).is_err()
 }
 
+test "end tags without a start tag move the depth below zero" {
+    let data = test_document(true, [test_end(10), test_end(10), test_start(3, []), test_start(4, []), test_end(4), test_start(4, []), test_end(4)])
+    let expected = """
+        <?xml version="1.0" encoding="utf-8"?>
+        </text>
+        </text>
+
+        <manifest
+        xmlns:android="http://schemas.android.com/apk/res/android">
+
+        <uses-sdk />
+
+        <uses-sdk />
+
+        """
+    assert std.text.from_utf8_lossy(decode_xml(data)?) == expected
+    assert read_permissions(data)?.len() == 3
+}
+
 test "the pieces of a decoded file make up its text" {
     let data = test_manifest(true)
     let .Some(decoder) = XmlDecoder.new(data)? else { fail damaged("it is XML") }
