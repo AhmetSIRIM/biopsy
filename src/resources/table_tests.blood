@@ -166,6 +166,18 @@ test "a package without names does not hide the others" {
     }
 }
 
+test "only whole chunks may follow a table" {
+    provide { std.sys.Host } {
+        let chunk = test_table()
+        chunk.push_bytes(test_chunk(STRING_POOL, [], []))
+        assert Table.read(chunk)?.package_names() == ["app"]
+        let zeros = test_table()
+        zeros.push_bytes([0, 0, 0, 0])
+        let refused: Option<Table> = try Table.read(zeros)
+        assert refused.is_none()
+    }
+}
+
 test "a table may have many packages" {
     provide { std.sys.Host } {
         let more: Vec<u8> = []

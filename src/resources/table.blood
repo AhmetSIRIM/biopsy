@@ -73,6 +73,9 @@ pub fn Table.read(data: [u8]) -> Table needs { std.sys.Random } fails { biopsy.F
         at = child.end()
     }
     if strings.is_none() { fail damaged("the table has no strings") }
+    // Nothing is needed from behind the table, but apkanalyzer refuses a file with a broken rest.
+    at = whole.end()
+    while at < data.len() { at = read_chunk(data, at)?.end() }
     Table { data, strings, packages: in_java_order(found)? }
 }
 
