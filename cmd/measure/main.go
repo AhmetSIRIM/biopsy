@@ -1,5 +1,5 @@
 // Command measure runs the same commands with biopsy and with apkanalyzer, one process at a time,
-// and prints the median time and the highest memory use as a Markdown table.
+// and prints the median time, the highest memory use and the cores in use as a Markdown table.
 //
 //	go run ./cmd/measure -apkanalyzer PATH small.apk large.apk
 package main
@@ -20,15 +20,19 @@ import (
 )
 
 var commands = []string{
+	"apk summary",
 	"files list",
-	"files list --raw-size --download-size",
-	"files cat --file classes.dex",
+	"manifest print",
+	"dex references",
+	"dex packages",
 	"apk download-size",
 }
 
 type result struct {
 	time   time.Duration
 	memory int64
+	// cores is the processor time divided by the time that passed.
+	cores float64
 }
 
 func main() {
@@ -44,8 +48,8 @@ func main() {
 	if *only != "" {
 		commands = []string{*only}
 	}
-	fmt.Println("| APK | Command | biopsy | apkanalyzer | Faster | biopsy memory | apkanalyzer memory |")
-	fmt.Println("|---|---|--:|--:|--:|--:|--:|")
+	fmt.Println("| APK | Command | biopsy | apkanalyzer | Faster | biopsy memory | apkanalyzer memory | biopsy cores | apkanalyzer cores |")
+	fmt.Println("|---|---|--:|--:|--:|--:|--:|--:|--:|")
 	for _, apk := range flag.Args() {
 		info, err := os.Stat(apk)
 		if err != nil {
@@ -56,9 +60,9 @@ func main() {
 			args := append(strings.Fields(command), apk)
 			ours := measure(*biopsy, args, *runs)
 			theirs := measure(*apkanalyzer, args, *runs)
-			fmt.Printf("| %s | `%s` | %s | %s | %.1fx | %d MB | %d MB |\n", name, command,
+			fmt.Printf("| %s | `%s` | %s | %s | %.1fx | %d MB | %d MB | %.1f | %.1f |\n", name, command,
 				milliseconds(ours.time), milliseconds(theirs.time), float64(theirs.time)/float64(ours.time),
-				ours.memory>>20, theirs.memory>>20)
+				ours.memory>>20, theirs.memory>>20, ours.cores, theirs.cores)
 		}
 	}
 }
@@ -67,18 +71,25 @@ func milliseconds(d time.Duration) string {
 	return fmt.Sprintf("%.1f ms", float64(d.Microseconds())/1000)
 }
 
-// measure returns the median time and the highest memory use of all runs.
+// measure returns the median time and cores, and the highest memory use of all runs.
 func measure(program string, args []string, runs int) result {
 	run(program, args)
 	times := make([]time.Duration, 0, runs)
+	cores := make([]float64, 0, runs)
 	var memory int64
 	for range runs {
 		r := run(program, args)
 		times = append(times, r.time)
+		cores = append(cores, r.cores)
 		memory = max(memory, r.memory)
 	}
 	slices.Sort(times)
-	return result{time: (times[(runs-1)/2] + times[runs/2]) / 2, memory: memory}
+	slices.Sort(cores)
+	return result{
+		time:   (times[(runs-1)/2] + times[runs/2]) / 2,
+		memory: memory,
+		cores:  (cores[(runs-1)/2] + cores[runs/2]) / 2,
+	}
 }
 
 func run(program string, args []string) result {
@@ -95,5 +106,6 @@ func run(program string, args []string) result {
 	if runtime.GOOS != "darwin" {
 		memory *= 1024 // Linux counts in kilobytes.
 	}
-	return result{time: took, memory: memory}
+	used := cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
+	return result{time: took, memory: memory, cores: float64(used) / float64(took)}
 }
