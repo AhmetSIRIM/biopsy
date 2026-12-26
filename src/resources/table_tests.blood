@@ -87,7 +87,7 @@ priv fn test_table_of(entries: [u8], more: [u8]) -> Vec<u8> {
     test_chunk(TABLE, test_numbers([1]), body)
 }
 
-priv fn names(data: [u8], configuration: str) -> str fails { biopsy.Failure } {
+priv fn names(data: [u8], configuration: str) -> str needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
     let table = Table.read(data)?
     let lines = table.lines(table.package(.None)?, "string", configuration)?
     let out = std.bytes.Bytes.new()
@@ -116,17 +116,20 @@ priv fn test_empty_package(name: str) -> Vec<u8> {
 }
 
 test "a table gives its packages, configurations and names" {
-    let data = test_table()
-    let table = Table.read(data)?
-    assert table.package_names() == ["app"]
-    assert table.package(.Some("app"))?.name == "app"
-    assert (try table.package(.Some("other"))).is_err()
-    assert table.configurations(table.package(.None)?, "string")? == ["default", "land", "port"]
-    assert (try table.configurations(table.package(.None)?, "color")).is_err()
-    assert names(data, "default")? == "one\ntwo\nthree\n"
-    assert names(data, "land")? == "three\ntwo\none\n"
-    assert names(data, "port")? == "two\none\n"
-    assert (try names(data, "night")).is_err()
+    provide { std.sys.Host } {
+        let data = test_table()
+        let table = Table.read(data)?
+        assert table.package_names() == ["app"]
+        assert table.package(.Some("app"))?.name == "app"
+        assert (try table.package(.Some("other"))).is_err()
+        assert table.configurations(table.package(.None)?, "string")? == ["default", "land", "port"]
+        assert (try table.configurations(table.package(.None)?, "color")).is_err()
+        assert names(data, "default")? == "one\ntwo\nthree\n"
+        assert names(data, "land")? == "three\ntwo\none\n"
+        assert names(data, "port")? == "two\none\n"
+        let missing: Option<str> = try names(data, "night")
+        assert missing.is_none()
+    }
 }
 
 test "a table gives the values of a resource" {
@@ -145,6 +148,17 @@ test "a package without names does not hide the others" {
         assert table.package_names().len() == 2
         assert table.configurations(table.package(.Some("app"))?, "string")? == ["default", "land", "port"]
         assert (try table.configurations(table.package(.Some("bare"))?, "string")).is_err()
+    }
+}
+
+test "a table may have many packages" {
+    provide { std.sys.Host } {
+        let more: Vec<u8> = []
+        for i in 0..600 { more.push_bytes(test_empty_package("p${i / 2}")) }
+        let names = Table.read(test_table_of(test_entries(), more))?.package_names()
+        assert names.len() == 601
+        let at = names.find_index({ n => n == "p7" }) ?? 0
+        assert names[at + 1] == "p7"
     }
 }
 

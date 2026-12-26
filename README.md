@@ -46,7 +46,7 @@ Different on purpose:
 - Damage in a part that a command does not need is not noticed, and permission names are printed
   with odd characters such as NUL.
 - What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces, a
-  resource table with more than 256 packages, a value longer than 64 MiB and a list of names or values
+  resource table with more than 65536 packages, a value longer than 64 MiB and a list of names or values
   longer than 1 GiB.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.

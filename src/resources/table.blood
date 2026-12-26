@@ -7,7 +7,7 @@ const TYPE_SPEC: u16 = 0x0202
 const PACKAGE_NAME_UNITS: u64 = 128
 
 /// No real table comes near these. They keep the work on a damaged one small.
-const MOST_PACKAGES: u64 = 256
+const MOST_PACKAGES: u64 = 65536
 const LONGEST_LISTING: u64 = 1073741824
 const LONGEST_LINE: u64 = 67108864
 
@@ -57,7 +57,7 @@ enum EntryKind {
 }
 
 /// Reads the head of a table and finds its packages, in the order in which apkanalyzer lists them.
-pub fn Table.read(data: [u8]) -> Table fails { biopsy.Failure } {
+pub fn Table.read(data: [u8]) -> Table needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
     let whole = read_chunk(data, 0)?
     if whole.kind != TABLE { fail damaged("they are not a resource table") }
     let strings: Option<Chunk> = .None
@@ -73,17 +73,26 @@ pub fn Table.read(data: [u8]) -> Table fails { biopsy.Failure } {
         at = child.end()
     }
     if strings.is_none() { fail damaged("the table has no strings") }
-    Table { data, strings, packages: in_java_order(found) }
+    Table { data, strings, packages: in_java_order(found)? }
 }
 
 /// Packages with one name stay together, at the place of the first.
-priv fn in_java_order(found: Vec<Package>) -> Vec<Package> {
+priv fn in_java_order(found: Vec<Package>) -> Vec<Package> needs { std.sys.Random } fails { std.sys.IoError } {
     let names: Vec<str> = []
-    for p in found { if !names.any({ n => n == p.name }) { names.push(p.name.clone()) } }
-    let sorted: Vec<Package> = []
-    for i in biopsy.java.hash_order(names) {
-        for p in found { if p.name == names[i] { sorted.push(p.clone()) } }
+    let groups: Vec<Vec<Package>> = []
+    let places: std.SecureMap<str, u64> = std.SecureMap.new()?
+    for p in found {
+        let known: Option<u64> = try places.get(p.name)
+        if known is .Some(place) {
+            groups[place].push(p.clone())
+        } else {
+            places.insert(p.name.clone(), names.len())
+            names.push(p.name.clone())
+            groups.push([p.clone()])
+        }
     }
+    let sorted: Vec<Package> = []
+    for i in biopsy.java.hash_order(names) { for p in groups[i] { sorted.push(p.clone()) } }
     sorted
 }
 

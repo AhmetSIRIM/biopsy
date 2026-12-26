@@ -5,7 +5,7 @@ const TABLE_FILE: str = "resources.arsc"
 pub fn resources_packages(
     data: [u8],
     mut out: std.io.StdoutWriter,
-) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
     for name in biopsy.resources.Table.read(content)?.package_names() { write_line(mut out, name)? }
 }
@@ -14,7 +14,7 @@ pub fn resources_configs(
     data: [u8],
     input: biopsy.cli.Input,
     mut out: std.io.StdoutWriter,
-) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
     let kind = input.required("type")?
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
     let table = biopsy.resources.Table.read(content)?
@@ -26,7 +26,7 @@ pub fn resources_names(
     data: [u8],
     input: biopsy.cli.Input,
     mut out: std.io.StdoutWriter,
-) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
     let kind = input.required("type")?
     let configuration = input.required("config")?
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
