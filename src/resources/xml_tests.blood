@@ -258,6 +258,18 @@ test "the pieces of a decoded file make up its text" {
     assert longest < 100
 }
 
+test "a namespace is found among many" {
+    let spaces = Namespaces {}
+    for i in 0..MOST_NAMESPACES { spaces.add("u${i * 7 % MOST_NAMESPACES}", "p$i")? }
+    spaces.add("u7", "other")?
+    assert std.bytes.eq(spaces.prefix("u7"), "other")
+    assert std.bytes.eq(spaces.prefix("u14"), "p2")
+    assert std.bytes.eq(spaces.prefix("u"), "")
+    assert std.bytes.eq(spaces.prefix("v"), "")
+    assert spaces.uris[1] == "u7"
+    assert (try spaces.add("one more", "p")).is_err()
+}
+
 test "one string used very often is refused" {
     let long = "x".repeat(120)
     let pool = test_pool([long.clone()], true)
