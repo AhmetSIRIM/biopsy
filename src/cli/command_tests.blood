@@ -14,10 +14,28 @@ test "options may be shortened, joined with their value and mixed with files" {
 }
 
 test "an unclear, unknown or unfinished option is refused" {
-    let refused: Vec<str> = ["--raw", "--nope", "--file", "--raw-size=1"]
+    let refused: Vec<str> = ["--raw", "--nope", "--file", "--file=", "--=x", "-z", "-é"]
     for arg in refused { assert (try parse(files_list(), [arg.clone()])).is_err() }
     let twice = parse(files_list(), ["--file", "a", "--file", "b"])?
     assert (try twice.required("file")).is_err()
+}
+
+test "letters may share a dash and a flag ignores its value" {
+    let command = Command {
+        subject: "", verb: "", help: "",
+        switches: [Switch { name: "raw", help: "" }, Switch { name: "dex", help: "" }, Switch { name: "file", takes_value: true, help: "" }]
+    }
+    let input = parse(command, ["-rdfa=b", "--raw=no", "--file=", "c"])?
+    assert input.has("raw") && input.has("dex")
+    assert input.files.len() == 0
+    assert [s.1.clone() for s in input.switches if s.0 == "file"] == ["a=b", "c"]
+}
+
+test "global options end at the subject" {
+    let global = parse_global(["-h", "files", "list", "--raw-size"])?
+    assert global.has("human-readable")
+    assert global.files == ["files", "list", "--raw-size"]
+    assert (try parse_global(["--raw-size", "files"])).is_err()
 }
 
 test "sizes are rounded as Java rounds them" {
