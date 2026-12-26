@@ -257,12 +257,12 @@ pub fn usage() -> str {
     let out = "Usage: biopsy [--human-readable] <subject> <verb> [options] <apk>\n\nCommands:\n"
     let all = commands()
     for c in all {
-        out.push("  ${padded("${c.subject} ${c.verb}", 26)}${c.help}\n")
-        for s in c.switches { out.push("    ${padded(switch_label(s), 24)}${s.help}\n") }
+        out.push("  ${padded("${c.subject} ${c.verb}", 30)}${c.help}\n")
+        for s in c.switches { out.push("    ${padded(switch_label(s), 28)}${s.help}\n") }
     }
     out.push("\nGlobal options, given before the subject:\n")
-    out.push("    ${padded("--human-readable", 24)}Print sizes in human readable format.\n")
-    out.push("    ${padded("--version", 24)}Print the version.\n")
+    out.push("    ${padded("--human-readable", 28)}Print sizes in human readable format.\n")
+    out.push("    ${padded("--version", 28)}Print the version.\n")
     out
 }
 
