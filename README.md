@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk file-size`, `apk download-size`, `files list`, `files cat`, `dex list`,
-`dex references` and `dex packages`. `biopsy --help` lists them with their options.
+`biopsy --help` lists the commands with their options. These commands of apkanalyzer are not there
+yet: `apk features`, `apk compare`, `dex code` and `dex reference-tree`.
 
 ## The same output
 
@@ -57,8 +57,21 @@ Different on purpose:
 - The `dex` commands stop with an error, maybe after a part of the output, once they have done far
   more work than real dex files of that size need. A small file could otherwise take endless time,
   memory and output.
-- With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
-  language.
+- The decimal sign is always a point, in sizes, values and XML. apkanalyzer uses the one of your language.
+- A decimal value above 10^19 can, in rare cases, end in another digit, because Java's own
+  arithmetic overflows there.
+- `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
+  as one whose version code is a reference.
+- `resources xml` does not care what the APK is called. apkanalyzer wants a name that ends in `.apk`.
+- Damage in a part that a command does not need is not noticed, and permission names are printed
+  with odd characters such as NUL.
+- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
+  a manifest with elements inside elements over more than 4096 levels, more than 16 MiB of names behind
+  `manifest permissions`, a resource table with more than 65536 packages, a value longer than 64 MiB, a
+  list of names or values longer than 1 GiB, and a type whose resources share their values so often
+  that more than 1 GiB would be read.
+- For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
+  as a second prefix for the same address.
 
 ## License
 
