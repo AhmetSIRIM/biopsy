@@ -5,6 +5,9 @@ namespace biopsy.dex
 const COST_RATIO: u64 = 128
 const FREE_COST: u64 = 1073741824
 
+const OUTPUT_RATIO: u64 = 32
+const FREE_OUTPUT: u64 = 67108864
+
 /// A dex file inside an APK, or a file on the disk that is one itself.
 pub struct DexFile {
     pub name: Vec<u8>
@@ -150,6 +153,14 @@ pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure
         selected.push(found.files[at].clone())
     }
     found.files = selected
+}
+
+/// How many bytes to print about the dex files at most. Every line about a member repeats the name of
+/// its class, so a small file with one very long name could fill the disk.
+pub fn DexFiles.longest_output(found: DexFiles) -> u64 {
+    let longest = FREE_OUTPUT
+    for dex in found.files { longest += dex.size * OUTPUT_RATIO }
+    longest
 }
 
 /// Lists what one of the dex files declares and uses. The hashes of the names are made with `key`.

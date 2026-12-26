@@ -54,6 +54,8 @@ Different on purpose:
   damage behind it goes unnoticed.
 - `dex packages` refuses types with impossible names, very long names, very many packages inside each
   other, and files that share their parts far too often. Small files could take endless work.
+- `dex packages` stops with an error once it has printed far more than the dex files can explain. One
+  very long name could fill the disk.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 
