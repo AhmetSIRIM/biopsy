@@ -162,13 +162,17 @@ pub fn PackageTree.read(
         std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
     }
     let tree = PackageTree.new(key, found.effort)
-    let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, key) }
-    for listing in move listings {
-        match move listing {
-            .Ok(l) => tree.add(move l)?,
+    let results = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, key) }
+    let listings: Vec<Listing> = Vec.with_capacity(results.len())
+    for result in move results {
+        listings.push(match move result {
+            .Ok(listing) => move listing,
             .Err(e) => { fail e }
-        }
+        })
     }
+    // A damaged file ends this before any file costs work for the tree: the size that it claims
+    // allows work for which there are no bytes.
+    for listing in move listings { tree.add(move listing)? }
     tree.sum()
     tree
 }

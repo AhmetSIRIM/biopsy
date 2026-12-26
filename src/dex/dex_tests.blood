@@ -519,6 +519,36 @@ test "only bytes that can be there allow work" {
     assert found.effort.left <= FREE_TOTAL_EFFORT + small.len() * EFFORT_RATIO
 }
 
+test "a damaged file is reported before the others cost work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It claims to unpack to very much, and it has enough packed bytes for that.
+        let liar = second_dex()
+        let noise: u32 = 1
+        for _ in 0..100000 {
+            noise = (noise * 75 + 74) % 65537
+            liar.push((noise & 255).to_u8())
+        }
+        put_u32(mut liar, 32, 100000000)
+        let data = biopsy.archive.zip([
+            biopsy.archive.Sample { name: "classes.dex", content: first_dex() }
+            biopsy.archive.Sample { name: "liar.dex", content: liar, deflated: true }
+        ])
+        let entry_at = std.bytes.rfind(data, b"PK\x01\x02") ?? 0
+        put_u32(mut data, entry_at + 24, 100000000)
+        let found = find_dex_files(data, "sample.apk")?
+        assert found.files.len() == 2
+        found.effort.left = 0
+        let message: str = try {
+            let _ = PackageTree.read(data, found)?
+            "nothing"
+        } catch {
+            biopsy.Failure { message } => message
+            std.sys.IoError { .. } => "random numbers"
+        }
+        assert message.contains("liar.dex")
+    }
+}
+
 test "many dex files share one free part of text" {
     provide { std.sys.Host } {
         // Each parameter repeats a type name of a hundred letters.
