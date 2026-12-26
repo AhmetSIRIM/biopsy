@@ -1,0 +1,66 @@
+namespace biopsy.manifest
+
+const ANDROID: str = "http://schemas.android.com/apk/res/android"
+
+/// What apkanalyzer reads from the manifest, with its defaults.
+pub struct Facts {
+    pub application_id: Option<str> = .None
+    pub version_code: Option<i32> = .None
+    pub version_name: Option<str> = .None
+    pub debuggable: bool = false
+    min_sdk: i32 = 1
+    min_sdk_name: Option<str> = .None
+    target_sdk: i32 = 0
+}
+
+/// The lowest Android version, or its code name while that version has no number. The word
+/// `null` is what Java prints for a name that is missing.
+pub fn Facts.min_sdk(facts: Facts) -> str {
+    if facts.min_sdk != 0 { return "${facts.min_sdk}" }
+    if facts.min_sdk_name is .Some(name) { name.clone() } else { "null" }
+}
+
+/// The target version, which is the lowest one if the manifest names none.
+pub fn Facts.target_sdk(facts: Facts) -> i32 { if facts.target_sdk == 0 { facts.min_sdk } else { facts.target_sdk } }
+
+/// Reads a number as Java's `Integer.parseInt` does.
+priv fn java_int(text: str) -> Option<i32> {
+    let digits: view str = if text.starts_with("+") || text.starts_with("-") { text[1..] } else { text[0..] }
+    if digits.is_empty() { return .None }
+    let number: i64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if !std.text.is_ascii_digit(c) || number > std.i32.MAX.to_i64() { return .None }
+        number = number * 10 + (c - '0').to_i64()
+    }
+    if text.starts_with("-") { number = -number }
+    if number > std.i32.MAX.to_i64() || number < std.i32.MIN.to_i64() { return .None }
+    .Some(number.to_i32())
+}
+
+/// Reads the facts from a manifest in text form.
+pub fn read_facts(text: [u8]) -> Facts fails { biopsy.Failure } {
+    let facts = Facts {}
+    let reader = Reader.new(text)?
+    let in_manifest = false
+    while reader.next()? is .Some(tag) {
+        let name = reader.local(tag.name)
+        if tag.depth == 0 && name == b"manifest" {
+            in_manifest = true
+            facts.application_id = reader.value(tag, "", "package")?
+            if reader.value(tag, ANDROID, "versionCode")? is .Some(code) { facts.version_code = java_int(code) }
+            facts.version_name = reader.value(tag, ANDROID, "versionName")?
+        } else if in_manifest && tag.depth == 1 && name == b"uses-sdk" {
+            facts.min_sdk_name = reader.value(tag, ANDROID, "minSdkVersion")?
+            if facts.min_sdk_name is .Some(min) { facts.min_sdk = java_int(min) ?? 0 }
+            if reader.value(tag, ANDROID, "targetSdkVersion")? is .Some(target) {
+                if java_int(target) is .Some(number) { facts.target_sdk = number }
+            }
+        } else if in_manifest && tag.depth == 1 && name == b"application" {
+            if reader.value(tag, ANDROID, "debuggable")? is .Some(value) {
+                facts.debuggable = std.text.eq_ignore_ascii_case(value, "true")
+            }
+        }
+    }
+    facts
+}

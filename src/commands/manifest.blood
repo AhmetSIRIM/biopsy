@@ -1,0 +1,64 @@
+namespace biopsy.commands
+
+const MANIFEST: str = "AndroidManifest.xml"
+
+priv fn manifest_facts(data: [u8]) -> biopsy.manifest.Facts fails { biopsy.Failure } {
+    biopsy.manifest.read_facts(biopsy.resources.decode_xml(biopsy.archive.read_file(data, MANIFEST)?)?)?
+}
+
+priv fn write_line(mut out: std.io.StdoutWriter, line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out.write_str(line)?
+    out.write_byte('\n')?
+}
+
+/// The value, or the word that apkanalyzer prints for one that is missing.
+priv fn known(value: Option<str>) -> str { if value is .Some(text) { text.clone() } else { "UNKNOWN" } }
+
+priv fn version_code(facts: biopsy.manifest.Facts) -> str { if facts.version_code is .Some(code) { "$code" } else { "UNKNOWN" } }
+
+pub fn apk_summary(
+    data: [u8],
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let facts = manifest_facts(data)?
+    write_line(mut out, "${known(facts.application_id)}\t${version_code(facts)}\t${known(facts.version_name)}")?
+}
+
+pub fn manifest_print(
+    data: [u8],
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    out.write_bytes(biopsy.resources.decode_xml(biopsy.archive.read_file(data, MANIFEST)?)?)?
+}
+
+pub fn manifest_permissions(
+    data: [u8],
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let seen: std.SecureMap<str, ()> = std.SecureMap.new()?
+    let names: Vec<str> = []
+    for name in biopsy.resources.read_permissions(biopsy.archive.read_file(data, MANIFEST)?)? {
+        if seen.contains(name) { continue }
+        seen.insert(name.clone(), ())
+        names.push(name.clone())
+    }
+    for i in biopsy.java.hash_order(names) { write_line(mut out, names[i])? }
+}
+
+/// Prints the one fact that `verb` asks for.
+pub fn manifest_fact(
+    verb: str,
+    data: [u8],
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let facts = manifest_facts(data)?
+    let line = match verb {
+        "application-id" => facts.application_id ?? "null",
+        "version-name" => known(facts.version_name),
+        "version-code" => version_code(facts),
+        "min-sdk" => facts.min_sdk(),
+        "target-sdk" => "${facts.target_sdk()}",
+        _ => "${facts.debuggable}",
+    }
+    write_line(mut out, line)?
+}

@@ -63,6 +63,12 @@ priv fn run(
     match "${all[at].subject} ${all[at].verb}" {
         "apk file-size" => biopsy.commands.apk_file_size(data, input, mut out)?,
         "apk download-size" => biopsy.commands.apk_download_size(fd, data, input, mut out)?,
+        "apk summary" => biopsy.commands.apk_summary(data, mut out)?,
+        "manifest print" => biopsy.commands.manifest_print(data, mut out)?,
+        "manifest permissions" => biopsy.commands.manifest_permissions(data, mut out)?,
+        "manifest application-id" | "manifest version-name" | "manifest version-code" | "manifest min-sdk" | "manifest target-sdk" | "manifest debuggable" => {
+            biopsy.commands.manifest_fact(all[at].verb, data, mut out)?
+        }
         "files list" => biopsy.commands.files_list(data, input, mut out)?,
         "files cat" => biopsy.commands.files_cat(data, input, mut out)?,
         _ => (),

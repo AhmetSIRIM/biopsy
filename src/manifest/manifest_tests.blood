@@ -1,0 +1,35 @@
+namespace biopsy.manifest
+
+priv fn facts(attributes: str, content: str) -> Facts fails { biopsy.Failure } {
+    read_facts("$HEADER<manifest xmlns:a=\"$ANDROID\" $attributes>$content</manifest>\n")?
+}
+
+test "facts come from the direct children of the manifest" {
+    let read = facts("package=\"x.y\" a:versionCode=\"+7\" a:versionName=\"1&#46;0\"", """
+        <uses-sdk a:minSdkVersion="21" a:targetSdkVersion="36" />
+        <application a:debuggable="TRUE"><uses-sdk a:minSdkVersion="1" /></application>
+        """)?
+    assert read.application_id == .Some("x.y")
+    assert read.version_code == .Some(7)
+    assert read.version_name == .Some("1.0")
+    assert read.min_sdk() == "21"
+    assert read.target_sdk() == 36
+    assert read.debuggable
+}
+
+test "what is missing gets the defaults of apkanalyzer" {
+    let read = facts("a:versionCode=\"0x10\" b=\"1\"", "")?
+    assert read.application_id == .None && read.version_code == .None
+    assert read.min_sdk() == "1"
+    assert read.target_sdk() == 1
+    assert facts("", "<uses-sdk a:minSdkVersion=\"Q\" />")?.min_sdk() == "Q"
+}
+
+test "text that is not well formed is refused" {
+    let ends: [str; 9] = [
+        "<b>", "</b>", "<b c=\"&\" />", "<b c=\"1\" c=\"2\" />", "<b c=\"<\" />", "<x:b />", "<!-- -->", "]]>", "&no;",
+    ]
+    for content in ends { assert (try facts("", content)).is_err() }
+    assert (try read_facts("$HEADER<a /><b />")).is_err()
+    assert (try read_facts("$HEADER")).is_err()
+}

@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk file-size`, `apk download-size`, `files list` and `files cat`. `biopsy --help` lists them
-with their options.
+So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat` and every
+`manifest` command. `biopsy --help` lists them with their options.
 
 ## The same output
 
@@ -37,8 +37,11 @@ Different on purpose:
 - An unknown command ends with status 1. apkanalyzer prints its help and ends with 0.
 - A missing file is an error for `apk file-size`. apkanalyzer prints `-1` and ends with 0.
 - An APK with encrypted entries or unknown packing methods can still be listed.
-- With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
-  language.
+- The decimal sign is always a point, in sizes and in XML. apkanalyzer uses the one of your language.
+- In XML a decimal number above 10^19 can, in rare cases, end in another digit, because Java's own
+  arithmetic overflows there.
+- `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
+  as one whose version code is a reference.
 
 ## License
 
