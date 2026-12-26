@@ -149,6 +149,25 @@ priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
     data[at..at + entry.packed]
 }
 
+/// Lends the content of an entry that is stored as it is, or nothing if it has to be unpacked.
+pub fn stored_content(data: [u8], entry: Entry) -> Option<[u8]> fails { biopsy.Failure } {
+    if entry.method != STORED || entry.encrypted { return .None }
+    .Some(payload(data, entry)?)
+}
+
+/// Unpacks at most the first `len` bytes of an entry.
+pub fn unpack_start(data: [u8], entry: Entry, len: u64) -> Vec<u8> fails { biopsy.Failure } {
+    if stored_content(data, entry)? is .Some(content) { return content[..std.num.min(len, content.len())].to_vec() }
+    if entry.method != DEFLATED || entry.encrypted { return unpack(data, entry)? }
+    let options = std.compress.deflate.Options { max_out: len, max_blocks: std.u64.MAX, size_hint: len }
+    let out: Vec<u8> = []
+    let packed = payload(data, entry)?
+    try { let _ = std.compress.deflate.inflate_prefix_into(packed, options, std.compress.deflate.WINDOW, mut out)? } catch {
+        e => { fail unpack_failure(data, entry, e) }
+    }
+    out
+}
+
 /// Unpacks one entry.
 pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
     let packed = payload(data, entry)?
@@ -162,12 +181,15 @@ pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
                 max_blocks: std.u64.MAX
                 size_hint: std.num.min(entry.unpacked, entry.packed * 8)
             }
-            try { std.compress.deflate.inflate(packed, options)? } catch {
-                e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e)}" } }
-            }
+            try { std.compress.deflate.inflate(packed, options)? } catch { e => { fail unpack_failure(data, entry, e) } }
         }
         _ => { fail biopsy.Failure { message: "$name is packed with method ${entry.method}, which Android does not read" } }
     }
+}
+
+priv fn unpack_failure(data: [u8], entry: Entry, error: std.compress.deflate.Error) -> biopsy.Failure {
+    let name = std.text.from_utf8_lossy(entry.name(data))
+    biopsy.Failure { message: "cannot unpack $name: ${unpack_error(error)}" }
 }
 
 priv fn unpack_error(error: std.compress.deflate.Error) -> str {
