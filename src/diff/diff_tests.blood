@@ -160,6 +160,8 @@ test "another way of packing is told from other content" {
         let claims_much = Amount { size: 5, checksum: 4, unpacked, method: 8 }
         assert library_report(claims_much, stored).contains("Largest growth")
         assert library_report(stored, claims_much).contains("Largest saving")
+        let claims_nothing = Amount { size: 300000, checksum: 5, unpacked: 0 }
+        assert library_report(claims_much, claims_nothing).contains("Largest growth")
     }
 }
 
@@ -171,6 +173,13 @@ test "a file that lost most of its content does not hide the reason" {
     let after = [library("lib/*/a.so", trimmed), library("lib/*/b.so", added)]
     assert libraries_report(before, after).contains("above all `lib/*/b.so` (new)")
     assert libraries_report(after, before).contains("above all `lib/*/b.so` (removed)")
+    // This one still grew, but by far less than its old content gains without packing.
+    let grown = [
+        library("lib/*/a.so", Amount { size: 1210000, checksum: 2, unpacked: 1210000 })
+        library("lib/*/b.so", added)
+    ]
+    assert libraries_report(before, grown).contains("above all `lib/*/b.so` (new)")
+    assert libraries_report(grown, before).contains("above all `lib/*/b.so` (removed)")
 }
 
 test "packages are the reason only if they grew as much as the code" {
