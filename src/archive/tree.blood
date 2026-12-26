@@ -8,9 +8,10 @@ const MOST_ARCHIVES: u64 = 10000
 const MOST_NODES: u64 = 2000000
 const MOST_PATH_BYTES: u64 = 268435456
 
-/// Bytes that may be unpacked: this many for each byte of the archive, and a part that is free.
-const UNPACKED_RATIO: u64 = 64
-const FREE_UNPACKED: u64 = 1073741824
+/// What reading may cost, see [Entry.cost]: this much for each byte of the archive, and a part that
+/// is free.
+const COST_RATIO: u64 = 64
+const FREE_COST: u64 = 1073741824
 
 /// Files up to this size are packed at the same time. A larger one is packed alone, on all cores,
 /// so that few of them are in memory at once.
@@ -47,7 +48,7 @@ pub struct Tree {
     nodes: Vec<Node>
     archives: u64 = 0
     path_bytes: u64 = 0
-    /// Bytes that may still be unpacked.
+    /// What reading may still cost.
     allowance: u64
 }
 
@@ -64,7 +65,7 @@ pub struct Wanted {
 pub fn Tree.read(data: [u8], wanted: Wanted) -> Tree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
     let tree = Tree {
         nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }]
-        allowance: data.len() * UNPACKED_RATIO + FREE_UNPACKED
+        allowance: data.len() * COST_RATIO + FREE_COST
     }
     tree.add_archive(data, ROOT, wanted, 0)?
     tree.sum_folders()
@@ -73,7 +74,7 @@ pub fn Tree.read(data: [u8], wanted: Wanted) -> Tree needs { std.sys.Random, std
 
 priv fn Tree.pay(mut tree: Tree, entry: Entry, data: [u8]) fails { biopsy.Failure } {
     let cost = entry.cost(data)
-    if cost > tree.allowance { fail biopsy.Failure { message: "the files unpack to far more than the size of the APK" } }
+    if cost > tree.allowance { fail biopsy.Failure { message: "the files in the APK take far too much work for its size" } }
     tree.allowance -= cost
 }
 
@@ -163,21 +164,23 @@ fn Tree.add_archive(
         if tree.nodes[id].first_child != NONE { continue }
         try {
             if depth == DEEPEST_ARCHIVE { fail biopsy.Failure { message: "too many archives inside each other" } }
+            tree.pay(entries[i], data)?
             if stored_content(data, entries[i])? is .Some(content) {
                 tree.add_archive(content, id, wanted, depth + 1)?
             } else {
-                tree.pay(entries[i], data)?
                 let content = unpack(data, entries[i])?
                 tree.add_archive(content, id, wanted, depth + 1)?
             }
         } catch {
-            biopsy.Failure { message } => { tree.add_error(id, message) }
+            biopsy.Failure { message } => { tree.add_error(id, message)? }
             _ => ?
         }
     }
 }
 
-priv fn Tree.add_error(mut tree: Tree, parent: u64, message: str) {
+priv fn Tree.add_error(mut tree: Tree, parent: u64, message: str) fails { biopsy.Failure } {
+    tree.path_bytes += tree.nodes[parent].path_len + message.len()
+    if tree.path_bytes > MOST_PATH_BYTES { fail biopsy.Failure { message: "too many damaged archives inside the APK" } }
     let id = tree.nodes.len()
     tree.nodes.push(Node { kind: .Error, name: std.bytes.of_str(message), parent, linked: true, packed: 0, gzipped: 0 })
     tree.nodes[parent].first_child = id
@@ -216,7 +219,7 @@ priv fn is_packed_again(entry: Entry, data: [u8]) -> bool { !entry.is_folder(dat
 /// Bytes of an entry after `gzip -9`, or `-1` if it is not part of a download.
 priv fn gzip_size(data: [u8], entry: Entry) -> i64 needs { std.tasks.Tasks } fails { biopsy.Failure } {
     if !is_packed_again(entry, data) { return -1 }
-    if entry.cost(data) > biopsy.gzip.MAX_INPUT { fail biopsy.Failure { message: "a file in the APK is larger than 4 GiB" } }
+    if std.num.max(entry.packed, entry.unpacked) > biopsy.gzip.MAX_INPUT { fail biopsy.Failure { message: "a file in the APK is larger than 4 GiB" } }
     if stored_content(data, entry)? is .Some(content) { return biopsy.gzip.size(content).to_i64() }
     biopsy.gzip.size(unpack(data, entry)?).to_i64()
 }

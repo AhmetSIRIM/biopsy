@@ -130,6 +130,14 @@ test "files that unpack to far more than the archive are refused" {
     }
 }
 
+test "bytes that unpack to nothing are not free" {
+    let content: Vec<u8> = Vec.filled(1000, 0)
+    let data = zip([Sample { name: "a", content: content.clone(), deflated: true }, Sample { name: "b", content }])
+    let entries = read_entries(data)?
+    assert entries[0].cost(data) == entries[0].packed * PACKED_COST + 1000
+    assert entries[1].cost(data) == 1000 * PACKED_COST
+}
+
 test "archives inside each other end at a limit" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let data: Vec<u8> = b"x"
