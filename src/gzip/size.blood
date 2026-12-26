@@ -120,7 +120,7 @@ priv fn meeting(before: [Mark], after: [Mark]) -> Option<(u64, u64)> {
 /// Counts the input from `place` to `stop` and returns where the search stands then. `data` begins
 /// with byte `origin` of the input and reaches far enough around the stretch, see [search].
 ///
-/// The stretches are searched at the same time, each without a match in progress. The
+/// The stretches are searched at the same time, each but the first without a match in progress. The
 /// symbols of two neighbours are joined at a place that both passed. Without such a place the
 /// second one is searched again from where the first one ended.
 priv fn Counter.add_input(
