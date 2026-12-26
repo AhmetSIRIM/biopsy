@@ -109,6 +109,54 @@ test "an archive may follow other bytes" {
     assert read_file(data, "two.txt")? == b"two"
 }
 
+test "a comment that looks like the end of an archive is skipped" {
+    let data = sample()
+    let comment = data.len() - 2
+    data[comment] = 22
+    data.push_u32_le(END_SIGNATURE)
+    for _ in 0..18 { data.push(0) }
+    assert read_file(data, "two.txt")? == b"two"
+    assert read_entries(zip([]))?.len() == 0
+}
+
+test "entries that share their bytes are refused" {
+    let data = zip([Sample { name: "a", content: Vec.filled(200, 1) }, Sample { name: "b", content: Vec.filled(200, 1) }])
+    let list = 2 * (LOCAL_SIZE + 1 + 200)
+    data[list + 20] = 255
+    data[list + 21] = 1
+    assert (try read_entries(data)).is_err()
+}
+
+test "archives and folders inside each other end at a limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data: Vec<u8> = b"x"
+        for _ in 0..DEEPEST_ARCHIVE + 2 { data = zip([Sample { name: "a.jar", content: data, deflated: true }]) }
+        assert listing(data)?.contains("too many archives inside each other")
+        let path = "x"
+        for _ in 0..DEEPEST_FOLDER { path = "a/$path" }
+        let folders: Option<str> = try listing(zip([Sample { name: path, content: [] }]))
+        assert folders.is_none()
+        let wide = zip([Sample { name: "x", content: [] }])
+        for _ in 0..7 {
+            let copies: Vec<Sample> = []
+            for i in 0..12 { copies.push(Sample { name: "$i.jar", content: wide.clone(), deflated: true }) }
+            wide = zip(copies)
+        }
+        let listed: Option<str> = try listing(wide)
+        assert listed.is_none()
+    }
+}
+
+test "a file that cannot be unpacked has no download size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = zip([Sample { name: "a", content: b"one one one one", deflated: true }])
+        data[LOCAL_SIZE + 1] = 7
+        let refused: Option<str> = try listing(data)
+        assert refused.is_none()
+        assert Tree.read(data, false)?.nodes.len() == 2
+    }
+}
+
 test "damaged archives are refused or read, but never crash" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let whole = sample()

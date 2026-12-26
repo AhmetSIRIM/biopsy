@@ -159,7 +159,11 @@ priv fn Counter.add_input(
 /// Bytes of `data` after `gzip -9`.
 pub fn size(data: [u8]) -> u64 needs { std.tasks.Tasks } {
     let c = Counter.new()
-    let _ = c.add_input(data, 0, Place { at: 0 }, data.len())
+    let place = Place { at: 0 }
+    // In parts, because the symbols of a part take more memory than its bytes.
+    while place.at < data.len() {
+        place = c.add_input(data, 0, place, std.num.min(place.at + STRETCH * std.tasks.Tasks.width(), data.len()))
+    }
     c.finish()
 }
 

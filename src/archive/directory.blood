@@ -17,7 +17,10 @@ const STORED: u16 = 0
 const DEFLATED: u16 = 8
 
 /// No file in an APK comes near this size. It keeps a zip bomb from filling the memory.
-const LARGEST_FILE: u64 = 1073741824
+pub const LARGEST_FILE: u64 = 1073741824
+
+/// Deflate makes nothing smaller than this.
+const BEST_RATIO: u64 = 1032
 
 /// One file or folder of an archive. It points into the archive and copies nothing.
 @derive(Copy)
@@ -53,20 +56,24 @@ struct Directory {
     shift: u64
 }
 
-priv fn find_end(data: [u8]) -> u64 fails { biopsy.Failure } {
+/// Finds the list of entries through the record at the end of the archive. A comment may follow
+/// that record and may look like one itself, so the list has to be where the record says.
+priv fn find_directory(data: [u8]) -> Directory fails { biopsy.Failure } {
     if data.len() < END_SIZE { fail broken("it is too short") }
     let at = data.len() - END_SIZE
     let lowest = if at > LONGEST_COMMENT { at - LONGEST_COMMENT } else { 0 }
     while true {
-        if u32_at(data, at) == END_SIGNATURE && at + END_SIZE + u16_at(data, at + 20).to_u64() <= data.len() { return at }
+        if u32_at(data, at) == END_SIGNATURE && at + END_SIZE + u16_at(data, at + 20).to_u64() <= data.len() {
+            if directory_before(data, at) is .Some(directory) { return directory }
+        }
         if at == lowest { break }
         at -= 1
     }
-    fail broken("the list of files at its end is missing")
+    fail broken("the list of files at its end is missing or damaged")
 }
 
-priv fn find_directory(data: [u8]) -> Directory fails { biopsy.Failure } {
-    let end = find_end(data)?
+priv fn directory_before(data: [u8], end_record: u64) -> Option<Directory> {
+    let end = end_record
     let len = u32_at(data, end + 12).to_u64()
     let claimed = u32_at(data, end + 16).to_u64()
     if end >= WIDE_LOCATOR_SIZE && u32_at(data, end - WIDE_LOCATOR_SIZE) == WIDE_LOCATOR_SIGNATURE {
@@ -77,16 +84,22 @@ priv fn find_directory(data: [u8]) -> Directory fails { biopsy.Failure } {
             end = wide
         }
     }
-    if len > end { fail broken("its list of files is longer than the file") }
+    if len > end || claimed > end - len { return .None }
     let at = end - len
-    if claimed > at { fail broken("its list of files is not where it should be") }
-    Directory { at, len, shift: at - claimed }
+    if len == 0 {
+        if claimed != end { return .None }
+    } else if len < ENTRY_SIZE || u32_at(data, at) != ENTRY_SIGNATURE {
+        return .None
+    }
+    .Some(Directory { at, len, shift: at - claimed })
 }
 
-/// Lists the entries of an archive in the order it stores them.
+/// Lists the entries of an archive in the order it stores them. Together they are not larger than
+/// the archive.
 pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
     let directory = find_directory(data)?
     let entries: Vec<Entry> = []
+    let packed: u64 = 0
     let at = directory.at
     let end = directory.at + directory.len
     while at < end {
@@ -108,6 +121,9 @@ pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
         let extra_at = at + ENTRY_SIZE + name_len
         read_wide_sizes(data[extra_at..extra_at + extra_len], mut entry)
         entry.local_at = (entry.local_at.checked_add(directory.shift)) ?? std.u64.MAX
+        // Entries that share their bytes would let a small file unpack to any size.
+        if entry.packed > data.len() - packed { fail broken("its files are larger than the archive") }
+        packed += entry.packed
         entries.push(entry)
         at += size
     }
@@ -157,29 +173,33 @@ pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
     match entry.method {
         STORED => packed.to_vec(),
         DEFLATED => {
+            let most = std.num.min(entry.unpacked, LARGEST_FILE)
             let options = std.compress.deflate.Options {
-                max_out: LARGEST_FILE
+                max_out: most
                 max_blocks: std.u64.MAX
-                size_hint: std.num.min(entry.unpacked, entry.packed * 8)
+                size_hint: std.num.min(most, entry.packed * BEST_RATIO)
             }
             try { std.compress.deflate.inflate(packed, options)? } catch {
-                e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e)}" } }
+                e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e, most)}" } }
             }
         }
         _ => { fail biopsy.Failure { message: "$name is packed with method ${entry.method}, which Android does not read" } }
     }
 }
 
-priv fn unpack_error(error: std.compress.deflate.Error) -> str {
+priv fn unpack_error(error: std.compress.deflate.Error, most: u64) -> str {
     match error {
-        .OutputTooLarge => "it is larger than 1 GiB",
+        .OutputTooLarge => if most == LARGEST_FILE { "it is larger than 1 GiB" } else { "it is larger than the archive says" },
         .Truncated => "its data ends too early",
         .Malformed | .ChecksumMismatch | .BlockLimit | .UnsupportedDictionary => "its data is damaged",
     }
 }
 
-/// Splits a path into its parts, without empty ones and with `.` and `..` resolved.
-priv fn path_parts(path: [u8]) -> Vec<Vec<u8>> {
+/// Splits a path into its parts, without empty ones and with `.` and `..` resolved. As in Java a
+/// backslash is a slash.
+priv fn path_parts(text: [u8]) -> Vec<Vec<u8>> {
+    let slashed: Vec<u8> = [if b == '\\' { '/' } else { b } for b in text]
+    let path: [u8] = slashed
     let parts: Vec<Vec<u8>> = []
     let start: u64 = 0
     while start < path.len() {
