@@ -49,8 +49,8 @@ priv fn add_reason(mut out: str, before: Contents, after: Contents, libraries: [
     let change = after.parts[main] - before.parts[main]
     let what = if grew { "growth" } else { "saving" }
     out.push("\nLargest $what: **${PARTS[main].lower()} ${signed_size(change)}**")
-    let repacked = repacked_size(if main == CODE { code } else { files }, main)
-    if (repacked > 0) == grew && repacked.abs() * 2 >= change.abs() {
+    let packing = packing_of(if main == CODE { code } else { files }, main)
+    if (packing > 0) == grew && packing.abs() * 2 >= change.abs() {
         out.push(", mostly because it is packed in another way")
     } else if main == CODE {
         // Packages are measured before packing, so they are compared with each other. Code that
@@ -69,10 +69,10 @@ priv fn add_reason(mut out: str, before: Contents, after: Contents, libraries: [
     out.push(". Download: ${signed_size(after.download_size - before.download_size)}.\n")
 }
 
-/// How much of the change of a part comes from files that are packed in another way.
-priv fn repacked_size(changes: [Change], part: u64) -> i64 {
+/// How much of the change of a part comes from packing files in another way.
+priv fn packing_of(changes: [Change], part: u64) -> i64 {
     let sum: i64 = 0
-    for c in changes { if part_of(c.name) == part && c.is_repacked() { sum += c.size() } }
+    for c in changes { if part_of(c.name) == part { sum += c.packing() } }
     sum
 }
 
@@ -202,10 +202,11 @@ priv fn version(facts: biopsy.manifest.Facts) -> str {
 fn code(text: str) -> str {
     if text.len() == 0 { return "(empty)" }
     let chars: Vec<u32> = []
+    let bytes = std.bytes.of_str(text)
     let at: u64 = 0
-    while at < text.len() {
+    while at < bytes.len() {
         chars.push(text.scalar_at(at))
-        at += std.text.scalar_len(std.bytes.of_str(text)[at])
+        at += std.text.scalar_len(bytes[at])
     }
     let out = "`"
     for i in 0..chars.len() {
@@ -221,10 +222,11 @@ fn code(text: str) -> str {
 }
 
 /// Characters that cannot be seen or change how others look, from the first to the last of a range.
-const HIDDEN: [(u32, u32); 17] = [
+const HIDDEN: [(u32, u32); 20] = [
     (0, 0x1F), (0x7F, 0x9F), (0xAD, 0xAD), (0x34F, 0x34F), (0x61C, 0x61C), (0x115F, 0x1160), (0x17B4, 0x17B5),
     (0x180B, 0x180F), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800), (0x3164, 0x3164),
-    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFF0, 0xFFFB), (0xE0000, 0xE0FFF),
+    (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFB),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
 ]
 
 priv fn is_hidden(c: u32) -> bool { HIDDEN.any({ range => c >= range.0 && c <= range.1 }) }

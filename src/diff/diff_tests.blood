@@ -123,7 +123,57 @@ test "permissions show up to which version they go" {
     assert kept.len() == 2 && kept[0].amount.size == -1 && kept[1].amount.size == 30
 }
 
+priv fn library(name: str, amount: Amount) -> Item { Item { name: std.bytes.of_str(name), amount } }
+
+/// Reports on an app whose native libraries change.
+priv fn libraries_report(before: [Item], after: [Item]) -> str {
+    let old = app(0, "camera")
+    let new = app(0, "camera")
+    for i in before { old.parts[1] += i.amount.size }
+    for i in after { new.parts[1] += i.amount.size }
+    old.file_size += old.parts[1]
+    new.file_size += new.parts[1]
+    old.files = [i.clone() for i in before]
+    new.files = [i.clone() for i in after]
+    report(old, new)
+}
+
+priv fn library_report(before: Amount, after: Amount) -> str {
+    libraries_report([library("lib/*/a.so", before)], [library("lib/*/a.so", after)])
+}
+
 test "another way of packing is told from other content" {
+    let deflated = Amount { size: 100000, checksum: 1, unpacked: 300000, method: 8 }
+    let stored = Amount { size: 300000, checksum: 1, unpacked: 300000 }
+    let large = Amount { size: 3000000, checksum: 2, unpacked: 3000000 }
+    let large_deflated = Amount { size: 1000000, checksum: 2, unpacked: 3000000, method: 8 }
+    let repacked = "mostly because it is packed in another way"
+    let grown = "above all `lib/*/a.so`"
+    assert library_report(deflated, stored).contains(repacked)
+    assert library_report(stored, deflated).contains(repacked)
+    assert library_report(deflated, Amount { size: 300500, checksum: 3, unpacked: 300500 }).contains(repacked)
+    assert library_report(deflated, large).contains(grown)
+    assert library_report(large, deflated).contains(grown)
+    assert library_report(stored, large_deflated).contains(grown)
+    assert library_report(stored, large).contains(grown)
+    for unpacked in [0x7FFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFF] {
+        let claims_much = Amount { size: 5, checksum: 4, unpacked, method: 8 }
+        assert library_report(claims_much, stored).contains("Largest growth")
+        assert library_report(stored, claims_much).contains("Largest saving")
+    }
+}
+
+test "a file that lost most of its content does not hide the reason" {
+    let deflated = Amount { size: 1200000, checksum: 1, unpacked: 3000000, method: 8 }
+    let trimmed = Amount { size: 10000, checksum: 2, unpacked: 10000 }
+    let added = Amount { size: 1900000, checksum: 3, unpacked: 1900000 }
+    let before = [library("lib/*/a.so", deflated)]
+    let after = [library("lib/*/a.so", trimmed), library("lib/*/b.so", added)]
+    assert libraries_report(before, after).contains("above all `lib/*/b.so` (new)")
+    assert libraries_report(after, before).contains("above all `lib/*/b.so` (removed)")
+}
+
+test "packages are the reason only if they grew as much as the code" {
     let before = app(0, "camera")
     let after = app(0, "camera")
     after.file_size += 500000
@@ -131,14 +181,17 @@ test "another way of packing is told from other content" {
     after.code[0].amount.size += 500000
     before.libraries = [item("com.a.b", 5000, 0)]
     after.libraries = [item("com.a.b", 5700, 0)]
-    // The same content, then other content that is no longer deflated, then only a larger file.
     assert report(before, after).contains("**code +488.3 KB**, mostly because it is packed in another way. Download")
+    after.libraries = [item("com.a.b", 5000, 0)]
     assert !report(before, after).contains("The code changed")
     after.code[0].amount.checksum = 9
-    after.code[0].amount.method = 8
-    assert report(before, after).contains("**code +488.3 KB**, mostly because it is packed in another way. Download")
-    after.code[0].amount.method = 0
+    after.libraries = [item("com.a.b", 5700, 0)]
     assert report(before, after).contains("**code +488.3 KB**. Download")
     after.libraries = [item("com.a.b", 905000, 0)]
     assert report(before, after).contains("**code +488.3 KB**, above all `com.a.b`. Download")
+}
+
+test "a very long name does not take long" {
+    let long = "a".repeat(5000000)
+    assert code(long).len() == LONGEST_NAME + 5
 }
