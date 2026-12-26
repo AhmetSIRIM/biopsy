@@ -73,7 +73,9 @@ for apk in "$@"; do
   if [[ -n "${CACHE}" ]]; then key="${version} $(checksum "${apk}")"; fi
   while read -r line; do printf '%s\0' "${apk}" "${line}" "${key}"; done \
     < <(grep -v '^#' "${here}/commands.txt")
-done | xargs -0 -n 3 -P "${JOBS:-4}" bash -euo pipefail -c 'compare_one "$@"' _
+done >"${work}/jobs"
+# Read from a file, because the bash of macOS gives up without a word when it waits on a full pipe.
+xargs -0 -n 3 -P "${JOBS:-4}" bash -euo pipefail -c 'compare_one "$@"' _ <"${work}/jobs"
 cat "${work}"/*/result >"${work}/log"
 
 grep -v '^same' "${work}/log" || true
