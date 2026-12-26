@@ -55,8 +55,9 @@ Different on purpose:
   as one whose version code is a reference.
 - Damage in a part that a command does not need is not noticed, and permission names are printed
   with odd characters such as NUL.
-- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces, and
-  a manifest with elements inside elements over more than 4096 levels.
+- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
+  a manifest with elements inside elements over more than 4096 levels, and more than 16 MiB of names
+  behind `manifest permissions`.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.
 
