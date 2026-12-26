@@ -1,0 +1,402 @@
+namespace biopsy.java
+
+/// Stands for no node.
+const NONE: u32 = 4294967295
+
+const FIRST_CAPACITY: u64 = 16
+
+/// A bucket with more keys becomes a tree, but only in a table of [SMALLEST_TREE_TABLE] buckets or
+/// more. A smaller table grows instead.
+const LONGEST_LIST: u32 = 8
+
+const SMALLEST_TREE_TABLE: u64 = 64
+
+/// A tree that is split into parts of this size or less becomes a list again.
+const SMALLEST_SPLIT: u32 = 6
+
+/// Tells the order in which a Java `HashMap` or `HashSet` lists its keys. It lists bucket by
+/// bucket, and within a bucket along a chain. A crowded bucket is also a red-black tree. Its
+/// chain depends on the shape of the tree: a new key goes behind its parent, and the root moves to
+/// the front whenever it changes. So this map builds the same trees.
+///
+/// Keys are numbers that count from 0 in the order in which they are added.
+pub struct HashMapOrder {
+    buckets: Vec<Bucket>
+    nodes: Vec<Node>
+    count: u64
+}
+
+@derive(Copy)
+struct Bucket {
+    first: u32 = 4294967295
+    is_tree: bool = false
+}
+
+@derive(Copy)
+struct Node {
+    hash: u32
+    next: u32 = 4294967295
+    previous: u32 = 4294967295
+    parent: u32 = 4294967295
+    /// Left and right.
+    children: [u32; 2] = [4294967295, 4294967295]
+    red: bool = false
+}
+
+pub fn HashMapOrder.new() -> HashMapOrder {
+    HashMapOrder { buckets: Vec.filled(FIRST_CAPACITY, Bucket {}), nodes: [], count: 0 }
+}
+
+/// Adds the next key, which is not in the map yet. `hash` is its Java hash code. If two keys have
+/// the same hash, `comes_before` says which one is smaller.
+pub fn HashMapOrder.add(mut map: HashMapOrder, hash: u32, comes_before: |u32, u32| -> bool) {
+    let key = map.nodes.len().to_u32()
+    map.nodes.push(Node { hash: (hash ^ (hash >> 16)) })
+    let at = map.bucket_of(key)
+    if map.buckets[at].is_tree {
+        map.add_to_tree(at, key, comes_before)
+    } else if map.buckets[at].first == NONE {
+        map.buckets[at].first = key
+    } else {
+        let last = map.buckets[at].first
+        let len: u32 = 1
+        while map.nodes[last].next != NONE {
+            last = map.nodes[last].next
+            len += 1
+        }
+        map.nodes[last].next = key
+        if len >= LONGEST_LIST {
+            if map.buckets.len() < SMALLEST_TREE_TABLE {
+                map.grow(comes_before)
+            } else {
+                map.make_tree(at, comes_before)
+            }
+        }
+    }
+    map.count += 1
+    if map.count > map.buckets.len() / 4 * 3 { map.grow(comes_before) }
+}
+
+/// The keys in the order of the map.
+pub fn HashMapOrder.keys(map: HashMapOrder) -> Vec<u32> {
+    let keys: Vec<u32> = Vec.with_capacity(map.count)
+    for bucket in map.buckets {
+        let key = bucket.first
+        while key != NONE {
+            keys.push(key)
+            key = map.nodes[key].next
+        }
+    }
+    keys
+}
+
+@inline
+priv fn HashMapOrder.bucket_of(map: HashMapOrder, key: u32) -> u64 {
+    map.nodes[key].hash.to_u64() & (map.buckets.len() - 1)
+}
+
+/// Doubles the table. Each bucket is split in two, and both parts keep their order.
+priv fn HashMapOrder.grow(mut map: HashMapOrder, comes_before: |u32, u32| -> bool) {
+    let old = map.buckets.len()
+    map.buckets.reserve(old)
+    for _ in 0..old { map.buckets.push(Bucket {}) }
+    for at in 0..old {
+        let bucket = map.buckets[at]
+        if bucket.first == NONE { continue }
+        let firsts: [u32; 2] = [NONE, NONE]
+        let lasts: [u32; 2] = [NONE, NONE]
+        let lens: [u32; 2] = [0, 0]
+        let key = bucket.first
+        while key != NONE {
+            let next = map.nodes[key].next
+            let part: u64 = if map.bucket_of(key) == at { 0 } else { 1 }
+            map.nodes[key].next = NONE
+            map.nodes[key].previous = lasts[part]
+            if lasts[part] == NONE { firsts[part] = key } else { map.nodes[lasts[part]].next = key }
+            lasts[part] = key
+            lens[part] += 1
+            key = next
+        }
+        for part in 0..2 {
+            let is_tree = bucket.is_tree && lens[part] > SMALLEST_SPLIT
+            let place = at + part * old
+            map.buckets[place] = Bucket { first: firsts[part], is_tree }
+            // A tree that stays whole keeps its shape.
+            if is_tree && lens[1 - part] > 0 { map.make_tree(place, comes_before) }
+        }
+    }
+}
+
+/// Makes a tree of a bucket by adding its keys in the order of the chain.
+priv fn HashMapOrder.make_tree(mut map: HashMapOrder, at: u64, comes_before: |u32, u32| -> bool) {
+    let root = map.buckets[at].first
+    let previous = NONE
+    let key = root
+    while key != NONE {
+        let n = map.nodes[key]
+        n.previous = previous
+        n.parent = NONE
+        n.children = [NONE, NONE]
+        n.red = false
+        map.nodes[key] = n
+        if previous != NONE {
+            let _ = map.hang(root, key, comes_before)
+            root = map.balance_added(root, key)
+        }
+        previous = key
+        key = n.next
+    }
+    map.buckets[at].is_tree = true
+    map.move_to_front(at, root)
+}
+
+/// Hangs a key into the tree under `root`, without balancing it, and returns the parent.
+priv fn HashMapOrder.hang(
+    mut map: HashMapOrder,
+    root: u32,
+    key: u32,
+    comes_before: |u32, u32| -> bool,
+) -> u32 {
+    let mine = map.nodes[key].hash.to_i32()
+    let parent = root
+    while true {
+        let other = map.nodes[parent].hash.to_i32()
+        let is_smaller = if mine == other { comes_before(key, parent) } else { mine < other }
+        let side: u64 = if is_smaller { 0 } else { 1 }
+        let next = map.nodes[parent].children[side]
+        if next == NONE {
+            map.nodes[key].parent = parent
+            map.nodes[parent].children[side] = key
+            break
+        }
+        parent = next
+    }
+    parent
+}
+
+priv fn HashMapOrder.add_to_tree(
+    mut map: HashMapOrder,
+    at: u64,
+    key: u32,
+    comes_before: |u32, u32| -> bool,
+) {
+    let root = map.buckets[at].first
+    let parent = map.hang(root, key, comes_before)
+    let next = map.nodes[parent].next
+    map.nodes[key].next = next
+    map.nodes[key].previous = parent
+    map.nodes[parent].next = key
+    if next != NONE { map.nodes[next].previous = key }
+    map.move_to_front(at, map.balance_added(root, key))
+}
+
+/// Puts the root of a tree at the start of its chain.
+priv fn HashMapOrder.move_to_front(mut map: HashMapOrder, at: u64, root: u32) {
+    let first = map.buckets[at].first
+    if root == NONE || root == first { return }
+    let previous = map.nodes[root].previous
+    let next = map.nodes[root].next
+    if previous != NONE { map.nodes[previous].next = next }
+    if next != NONE { map.nodes[next].previous = previous }
+    map.nodes[root].previous = NONE
+    map.nodes[root].next = first
+    if first != NONE { map.nodes[first].previous = root }
+    map.buckets[at].first = root
+}
+
+priv fn HashMapOrder.is_red(map: HashMapOrder, key: u32) -> bool { key != NONE && map.nodes[key].red }
+
+priv fn HashMapOrder.child(map: HashMapOrder, key: u32, side: u64) -> u32 {
+    if key == NONE { NONE } else { map.nodes[key].children[side] }
+}
+
+/// On which side of its parent a key hangs.
+priv fn HashMapOrder.side_of(map: HashMapOrder, key: u32, parent: u32) -> u64 {
+    if map.nodes[parent].children[0] == key { 0 } else { 1 }
+}
+
+/// Puts `new` where `old` hangs. Returns the root.
+priv fn HashMapOrder.replace(mut map: HashMapOrder, root: u32, old: u32, new: u32) -> u32 {
+    let parent = map.nodes[old].parent
+    if new != NONE { map.nodes[new].parent = parent }
+    if parent == NONE { return new }
+    map.nodes[parent].children[map.side_of(old, parent)] = new
+    root
+}
+
+/// Moves `key` down to `side`. Its child on the other side takes its place.
+priv fn HashMapOrder.rotate(mut map: HashMapOrder, root: u32, key: u32, side: u64) -> u32 {
+    let up = map.child(key, 1 - side)
+    if up == NONE { return root }
+    let between = map.nodes[up].children[side]
+    map.nodes[key].children[1 - side] = between
+    if between != NONE { map.nodes[between].parent = key }
+    let top = map.replace(root, key, up)
+    if top == up { map.nodes[up].red = false }
+    map.nodes[up].children[side] = key
+    map.nodes[key].parent = up
+    top
+}
+
+/// Balances the tree after `added` was hung into it. Returns the root.
+priv fn HashMapOrder.balance_added(mut map: HashMapOrder, root: u32, added: u32) -> u32 {
+    let top = root
+    let key = added
+    map.nodes[key].red = true
+    while true {
+        let parent = map.nodes[key].parent
+        if parent == NONE {
+            map.nodes[key].red = false
+            top = key
+            break
+        }
+        let above = map.nodes[parent].parent
+        if !map.nodes[parent].red || above == NONE { break }
+        let side = map.side_of(parent, above)
+        let uncle = map.nodes[above].children[1 - side]
+        if map.is_red(uncle) {
+            map.nodes[uncle].red = false
+            map.nodes[parent].red = false
+            map.nodes[above].red = true
+            key = above
+            continue
+        }
+        if map.side_of(key, parent) != side {
+            top = map.rotate(top, parent, side)
+            key = parent
+            parent = map.nodes[key].parent
+        }
+        map.nodes[parent].red = false
+        map.nodes[above].red = true
+        top = map.rotate(top, above, 1 - side)
+    }
+    top
+}
+
+/// Takes a key out of the map.
+pub fn HashMapOrder.remove(mut map: HashMapOrder, key: u32) {
+    let at = map.bucket_of(key)
+    map.count -= 1
+    if map.buckets[at].is_tree {
+        map.remove_from_tree(at, key)
+        return
+    }
+    let next = map.nodes[key].next
+    if map.buckets[at].first == key {
+        map.buckets[at].first = next
+        return
+    }
+    let before = map.buckets[at].first
+    while map.nodes[before].next != key { before = map.nodes[before].next }
+    map.nodes[before].next = next
+}
+
+priv fn HashMapOrder.remove_from_tree(mut map: HashMapOrder, at: u64, key: u32) {
+    let root = map.buckets[at].first
+    let next = map.nodes[key].next
+    let previous = map.nodes[key].previous
+    if previous == NONE { map.buckets[at].first = next } else { map.nodes[previous].next = next }
+    if next != NONE { map.nodes[next].previous = previous }
+    if map.buckets[at].first == NONE {
+        map.buckets[at].is_tree = false
+        return
+    }
+    // A small tree becomes a list. Java judges this by a few places near the root, not by a count.
+    let left = map.child(root, 0)
+    if left == NONE || map.child(root, 1) == NONE || map.child(left, 0) == NONE {
+        map.buckets[at].is_tree = false
+        return
+    }
+    map.move_to_front(at, map.unhang(root, key))
+}
+
+/// Takes a key out of the tree under `root`, but not out of the chain. Returns the root.
+priv fn HashMapOrder.unhang(mut map: HashMapOrder, root: u32, key: u32) -> u32 {
+    let top = root
+    if map.child(key, 0) != NONE && map.child(key, 1) != NONE { top = map.swap_with_successor(top, key) }
+    let left = map.child(key, 0)
+    let replacement = if left != NONE { left } else { map.child(key, 1) }
+    if replacement != NONE {
+        top = map.replace(top, key, replacement)
+        if top == replacement { map.nodes[top].red = false }
+        return if map.nodes[key].red { top } else { map.balance_removed(top, replacement) }
+    }
+    if !map.nodes[key].red { top = map.balance_removed(top, key) }
+    map.replace(top, key, NONE)
+}
+
+/// Lets a key with two children change places and colors with the next larger key.
+priv fn HashMapOrder.swap_with_successor(mut map: HashMapOrder, root: u32, key: u32) -> u32 {
+    let k = map.nodes[key]
+    let right = k.children[1]
+    let successor = right
+    while map.nodes[successor].children[0] != NONE { successor = map.nodes[successor].children[0] }
+    let s = map.nodes[successor]
+    let top = map.replace(root, key, successor)
+    map.nodes[successor].red = k.red
+    map.nodes[key].red = s.red
+    map.nodes[successor].children[0] = k.children[0]
+    map.nodes[k.children[0]].parent = successor
+    if successor == right {
+        map.nodes[successor].children[1] = key
+        map.nodes[key].parent = successor
+    } else {
+        map.nodes[successor].children[1] = right
+        map.nodes[right].parent = successor
+        map.nodes[s.parent].children[0] = key
+        map.nodes[key].parent = s.parent
+    }
+    map.nodes[key].children = [NONE, s.children[1]]
+    if s.children[1] != NONE { map.nodes[s.children[1]].parent = key }
+    top
+}
+
+/// Balances the tree after a black key above `start`, or `start` itself, left it. Returns the root.
+priv fn HashMapOrder.balance_removed(mut map: HashMapOrder, root: u32, start: u32) -> u32 {
+    let top = root
+    let key = start
+    while key != NONE && key != top {
+        let parent = map.nodes[key].parent
+        if parent == NONE || map.nodes[key].red {
+            map.nodes[key].red = false
+            return if parent == NONE { key } else { top }
+        }
+        let side = map.side_of(key, parent)
+        let far = 1 - side
+        let sibling = map.nodes[parent].children[far]
+        if map.is_red(sibling) {
+            map.nodes[sibling].red = false
+            map.nodes[parent].red = true
+            top = map.rotate(top, parent, side)
+            parent = map.nodes[key].parent
+            sibling = map.child(parent, far)
+        }
+        if sibling == NONE {
+            key = parent
+            continue
+        }
+        if !map.is_red(map.child(sibling, 0)) && !map.is_red(map.child(sibling, 1)) {
+            map.nodes[sibling].red = true
+            key = parent
+            continue
+        }
+        if !map.is_red(map.child(sibling, far)) {
+            map.nodes[map.nodes[sibling].children[side]].red = false
+            map.nodes[sibling].red = true
+            top = map.rotate(top, sibling, far)
+            parent = map.nodes[key].parent
+            sibling = map.child(parent, far)
+        }
+        if sibling != NONE {
+            map.nodes[sibling].red = map.is_red(parent)
+            let outer = map.nodes[sibling].children[far]
+            if outer != NONE { map.nodes[outer].red = false }
+        }
+        if parent != NONE {
+            map.nodes[parent].red = false
+            top = map.rotate(top, parent, side)
+        }
+        key = top
+    }
+    top
+}

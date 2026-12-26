@@ -1,13 +1,13 @@
 namespace biopsy.archive
 
-priv struct Sample {
+struct Sample {
     name: str
     content: Vec<u8>
     deflated: bool = false
 }
 
 /// Writes a zip archive with the given files.
-priv fn zip(samples: [Sample]) -> Vec<u8> {
+fn zip(samples: [Sample]) -> Vec<u8> {
     let out: Vec<u8> = []
     let list: Vec<u8> = []
     for s in samples {

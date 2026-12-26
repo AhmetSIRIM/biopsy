@@ -1,0 +1,186 @@
+namespace biopsy.dex
+
+/// The bytes that show whether a file is a dex file: magic, version and byte order.
+pub const HEADER_START: u64 = 44
+
+const HEADER_SIZE: u64 = 112
+
+/// From this version on several dex files can share one file, and the header says where it lies.
+const FIRST_WITH_CONTAINER: u64 = 41
+
+const LARGEST_NUMBER: u32 = 0x7FFFFFFF
+
+const LITTLE_ENDIAN: u32 = 0x12345678
+
+/// No name in a real app comes near this length. It keeps a damaged file from being searched over
+/// and over for the end of a name.
+const LONGEST_NAME: u64 = 65535
+
+/// One of the lists in a dex file that others point into by number.
+@derive(Copy)
+struct Table {
+    at: u64
+    pub count: u64
+    item_size: u64
+}
+
+/// An open dex file. It points into the bytes and copies nothing.
+pub struct File {
+    pub data: [u8]
+    pub strings: Table
+    pub types: Table
+    pub protos: Table
+    pub fields: Table
+    pub methods: Table
+    pub classes: Table
+    /// The bytes of this file alone. Several dex files can share `data`.
+    pub size: u64
+}
+
+/// An entry of the list of fields.
+@derive(Copy)
+pub struct FieldId {
+    pub class: u64
+    pub value_type: u64
+    pub name: u64
+}
+
+/// An entry of the list of methods.
+@derive(Copy)
+pub struct MethodId {
+    pub class: u64
+    pub proto: u64
+    pub name: u64
+}
+
+/// The types that a method takes and returns. The parameters are a list of 16 bit type numbers.
+@derive(Copy)
+pub struct Proto {
+    pub return_type: u64
+    pub parameters: [u8]
+}
+
+/// The version of a dex file that Android tools read, or none if `data` does not begin like one.
+pub fn version_of(data: [u8]) -> Option<u64> {
+    if data.len() < HEADER_START || !data.starts_with(b"dex\n") || data[7] != 0 { return .None }
+    let version: u64 = 0
+    for digit in data[4..7] {
+        if digit < '0' || digit > '9' { return .None }
+        version = version * 10 + (digit - '0').to_u64()
+    }
+    if version != 35 && (version < 37 || version > 41) { return .None }
+    if std.bytes.load_u32_le(data, 40) != LITTLE_ENDIAN { return .None }
+    .Some(version)
+}
+
+/// Checks a header for what makes apkanalyzer refuse a dex file of `len` bytes.
+fn check_header(data: [u8], at: u64, len: u64) fails { biopsy.Failure } {
+    // The size of the file, then the place of the map and the count and place of every list.
+    if u32_at(data, at + 32)? > LARGEST_NUMBER { fail damaged("its size is wrong") }
+    for i in 13..26 {
+        if u32_at(data, at + i * 4)? > LARGEST_NUMBER { fail damaged("a number in its header is too large") }
+    }
+    if u32_at(data, at + 52)?.to_u64() + 4 > len { fail damaged("its end is missing") }
+}
+
+/// Opens the dex file whose header lies at `at`. Its offsets count from the start of `data`.
+pub fn File.open(data: [u8], at: u64) -> File fails { biopsy.Failure } {
+    let .Some(version) = version_of(data) else { fail damaged("its first bytes are unknown") }
+    if data.len() < HEADER_SIZE || at > data.len() - HEADER_SIZE { fail damaged("its header is cut off") }
+    let base: u64 = if version >= FIRST_WITH_CONTAINER { u32_at(data, at + HEADER_SIZE + 4)?.to_u64() } else { 0 }
+    if base != at { fail damaged("it holds other data after its end") }
+    check_header(data, at, data.len())?
+    let size = u32_at(data, at + 32)?.to_u64()
+    if size < HEADER_SIZE { fail damaged("its size is wrong") }
+    File {
+        data
+        strings: table_at(data, at + 56, 4)?
+        types: table_at(data, at + 64, 4)?
+        protos: table_at(data, at + 72, 12)?
+        fields: table_at(data, at + 80, 8)?
+        methods: table_at(data, at + 88, 8)?
+        classes: table_at(data, at + 96, 32)?
+        size: std.num.min(size, data.len() - at)
+    }
+}
+
+priv fn table_at(data: [u8], header_at: u64, item_size: u64) -> Table fails { biopsy.Failure } {
+    let count = u32_at(data, header_at)?.to_u64()
+    let at = u32_at(data, header_at + 4)?.to_u64()
+    if count > 0 && (at > data.len() || count > (data.len() - at) / item_size) {
+        fail damaged("one of its lists lies outside the file")
+    }
+    Table { at, count, item_size }
+}
+
+@inline
+priv fn u32_at(data: [u8], at: u64) -> u32 fails { biopsy.Failure } {
+    if data.len() < 4 || at > data.len() - 4 { fail damaged("a value lies outside the file") }
+    std.bytes.load_u32_le(data, at)
+}
+
+@inline
+priv fn u16_at(data: [u8], at: u64) -> u16 fails { biopsy.Failure } {
+    if data.len() < 2 || at > data.len() - 2 { fail damaged("a value lies outside the file") }
+    std.bytes.load_u16_le(data, at)
+}
+
+/// Where item `index` of a list lies. The whole item is inside the file.
+@inline
+fn Table.item(table: Table, index: u64) -> u64 fails { biopsy.Failure } {
+    if index >= table.count { fail damaged("it points to an item that does not exist") }
+    table.at + index * table.item_size
+}
+
+pub fn File.cursor(file: File, at: u64) -> Cursor fails { biopsy.Failure } {
+    if at > file.data.len() { fail damaged("a value lies outside the file") }
+    Cursor { data: file.data, at }
+}
+
+/// The bytes of a string as the file stores them, which is not quite UTF-8: see [push_text].
+pub fn File.string(file: File, index: u64, mut effort: Effort) -> [u8] fails { biopsy.Failure } {
+    let at = u32_at(file.data, file.strings.item(index)?)?.to_u64()
+    let cursor = file.cursor(at)?
+    let _ = cursor.uleb()?
+    let limit = std.num.min(file.data.len(), cursor.at + LONGEST_NAME + 1)
+    let end = file.data.find_byte(cursor.at, limit, 0)
+    effort.spend(end - cursor.at)?
+    if end == file.data.len() { fail damaged("a string has no end") }
+    if end == limit { fail biopsy.Failure { message: "a name in the dex file is too long" } }
+    file.data[cursor.at..end]
+}
+
+/// The descriptor of a type, such as `Ljava/lang/String;` or `[I`.
+pub fn File.type_descriptor(file: File, index: u64, mut effort: Effort) -> [u8] fails { biopsy.Failure } {
+    file.string(u32_at(file.data, file.types.item(index)?)?.to_u64(), mut effort)?
+}
+
+@inline
+pub fn File.field(file: File, index: u64) -> FieldId fails { biopsy.Failure } {
+    let at = file.fields.item(index)?
+    FieldId {
+        class: u16_at(file.data, at)?.to_u64()
+        value_type: u16_at(file.data, at + 2)?.to_u64()
+        name: u32_at(file.data, at + 4)?.to_u64()
+    }
+}
+
+@inline
+pub fn File.method(file: File, index: u64) -> MethodId fails { biopsy.Failure } {
+    let at = file.methods.item(index)?
+    MethodId {
+        class: u16_at(file.data, at)?.to_u64()
+        proto: u16_at(file.data, at + 2)?.to_u64()
+        name: u32_at(file.data, at + 4)?.to_u64()
+    }
+}
+
+pub fn File.proto(file: File, index: u64) -> Proto fails { biopsy.Failure } {
+    let at = file.protos.item(index)?
+    let return_type = u32_at(file.data, at + 4)?.to_u64()
+    let list = u32_at(file.data, at + 8)?.to_u64()
+    if list == 0 { return Proto { return_type, parameters: file.data[0..0] } }
+    let len = u32_at(file.data, list)?.to_u64() * 2
+    if len > file.data.len() - list - 4 { fail damaged("a list of parameters lies outside the file") }
+    Proto { return_type, parameters: file.data[list + 4..list + 4 + len] }
+}

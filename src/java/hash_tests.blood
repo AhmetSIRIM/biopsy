@@ -1,8 +1,0 @@
-namespace biopsy.java
-
-test "keys come in the order of a Java HashMap" {
-    let keys: [str; 7] = ["alpha2", "beta5", "zeta1", "zeta6", "com.foo3", "com.bar4", "org.x7"]
-    let sorted = [keys[i].clone() for i in hash_order(keys)]
-    assert sorted == ["com.bar4", "beta5", "org.x7", "alpha2", "zeta6", "com.foo3", "zeta1"]
-    assert hash_code("a.b.é😀") == 0x5f53c0b3
-}

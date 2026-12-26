@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat`, and every
-`manifest` and `resources` command. `biopsy --help` lists them with their options.
+`biopsy --help` lists the commands with their options. These commands of apkanalyzer are not there
+yet: `apk features`, `apk compare`, `dex code` and `dex reference-tree`.
 
 ## The same output
 
@@ -48,6 +48,15 @@ Different on purpose:
 - An APK that Java refuses, for example for its file names or for bytes around it, may still be
   read. The same goes for an archive inside it, which apkanalyzer then shows with an error line. The
   sizes of such files can differ.
+- An APK with encrypted entries or unknown packing methods can still be listed.
+- An entry that cannot be unpacked does not stop the `dex` commands, unless its name ends in `.dex`.
+- `dex list` and `dex references` read only the start of a dex file that has an entry of its own, so
+  damage behind it goes unnoticed.
+- `dex packages` refuses types with impossible names, very long names and very many packages inside
+  each other.
+- The `dex` commands stop with an error, maybe after a part of the output, once they have done far
+  more work than real dex files of that size need. A small file could otherwise take endless time,
+  memory and output.
 - The decimal sign is always a point, in sizes, values and XML. apkanalyzer uses the one of your language.
 - A decimal value above 10^19 can, in rare cases, end in another digit, because Java's own
   arithmetic overflows there.

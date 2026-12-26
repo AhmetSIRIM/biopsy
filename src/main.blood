@@ -80,6 +80,9 @@ priv fn run(
         "resources xml" => biopsy.commands.resources_xml(data, input, mut out)?,
         "files list" => biopsy.commands.files_list(data, input, mut out)?,
         "files cat" => biopsy.commands.files_cat(data, input, mut out)?,
+        "dex list" => biopsy.commands.dex_list(data, input, mut out)?,
+        "dex references" => biopsy.commands.dex_references(data, input, mut out)?,
+        "dex packages" => biopsy.commands.dex_packages(data, input, mut out)?,
         _ => (),
     }
 }

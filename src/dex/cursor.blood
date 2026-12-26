@@ -1,0 +1,53 @@
+namespace biopsy.dex
+
+priv fn damaged(what: str) -> biopsy.Failure { biopsy.Failure { message: "not a valid dex file: $what" } }
+
+/// A place in the bytes of a dex file from which values are read one after the other.
+@derive(Copy)
+pub struct Cursor {
+    data: [u8]
+    pub at: u64
+}
+
+@inline
+pub fn Cursor.byte(mut c: Cursor) -> u8 fails { biopsy.Failure } {
+    if c.at >= c.data.len() { fail damaged("a value lies outside the file") }
+    let byte = c.data[c.at]
+    c.at += 1
+    byte
+}
+
+/// Reads a number of up to 32 bits that takes seven bits of each byte, the lowest first.
+@inline
+pub fn Cursor.uleb(mut c: Cursor) -> u32 fails { biopsy.Failure } {
+    let first = c.byte()?
+    if first < 128 { return first.to_u32() }
+    c.long_uleb(first)?
+}
+
+priv fn Cursor.long_uleb(mut c: Cursor, first: u8) -> u32 fails { biopsy.Failure } {
+    let value = first.to_u32() & 127
+    let shift: u32 = 7
+    while shift < 35 {
+        let byte = c.byte()?
+        value |= (byte.to_u32() & 127) << shift
+        if byte < 128 { return value }
+        shift += 7
+    }
+    fail damaged("a number is too long")
+}
+
+/// Reads a signed number that is stored like [Cursor.uleb], with the sign in its highest bit.
+pub fn Cursor.sleb(mut c: Cursor) -> i32 fails { biopsy.Failure } {
+    let start = c.at
+    let value = c.uleb()?
+    let bits = (c.at - start).to_u32() * 7
+    if bits >= 32 { return value.to_i32() }
+    let unused: u32 = 32 - bits
+    (value << unused).to_i32() >> unused.to_i32()
+}
+
+pub fn Cursor.skip(mut c: Cursor, count: u64) fails { biopsy.Failure } {
+    if count > c.data.len() - c.at { fail damaged("a value lies outside the file") }
+    c.at += count
+}

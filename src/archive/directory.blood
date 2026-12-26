@@ -168,7 +168,13 @@ priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
 pub fn Entry.cost(entry: Entry, data: [u8]) -> u64 {
     let packed = std.num.min(entry.packed, data.len())
     if entry.method == STORED { return packed }
-    packed * DEFLATED_COST + std.num.min(entry.unpacked, packed * BEST_RATIO)
+    packed * DEFLATED_COST + entry.most_content(data)
+}
+
+/// How many bytes an entry can hold at most, whatever size the archive claims.
+pub fn Entry.most_content(entry: Entry, data: [u8]) -> u64 {
+    let packed = std.num.min(entry.packed, data.len())
+    std.num.min(entry.unpacked, if entry.method == STORED { packed } else { packed * BEST_RATIO })
 }
 
 /// Lends the content of an entry that is stored as it is.
@@ -181,6 +187,19 @@ pub fn stored_content(data: [u8], entry: Entry) -> Option<[u8]> fails { biopsy.F
 
 priv fn contradicting(data: [u8], entry: Entry) -> biopsy.Failure {
     broken("the sizes of ${std.text.from_utf8_lossy(entry.name(data))} contradict each other")
+}
+
+/// Unpacks at most the first `len` bytes of an entry.
+pub fn unpack_start(data: [u8], entry: Entry, len: u64) -> Vec<u8> fails { biopsy.Failure } {
+    if stored_content(data, entry)? is .Some(content) { return content[..std.num.min(len, content.len())].to_vec() }
+    if entry.method != DEFLATED || entry.encrypted { return unpack(data, entry)? }
+    let options = std.compress.deflate.Options { max_out: len, max_blocks: std.u64.MAX, size_hint: len }
+    let out: Vec<u8> = []
+    let packed = payload(data, entry)?
+    try { let _ = std.compress.deflate.inflate_prefix_into(packed, options, std.compress.deflate.WINDOW, mut out)? } catch {
+        e => { fail unpack_failure(data, entry, e, len) }
+    }
+    out
 }
 
 /// Unpacks one entry.
@@ -201,13 +220,18 @@ pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
                 size_hint: std.num.min(most, entry.packed * BEST_RATIO)
             }
             let content = try { std.compress.deflate.inflate(packed, options)? } catch {
-                e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e, most)}" } }
+                e => { fail unpack_failure(data, entry, e, most) }
             }
             if content.len() != entry.unpacked { fail contradicting(data, entry) }
             content
         }
         _ => { fail biopsy.Failure { message: "$name is packed with method ${entry.method}, which Android does not read" } }
     }
+}
+
+priv fn unpack_failure(data: [u8], entry: Entry, error: std.compress.deflate.Error, most: u64) -> biopsy.Failure {
+    let name = std.text.from_utf8_lossy(entry.name(data))
+    biopsy.Failure { message: "cannot unpack $name: ${unpack_error(error, most)}" }
 }
 
 priv fn unpack_error(error: std.compress.deflate.Error, most: u64) -> str {

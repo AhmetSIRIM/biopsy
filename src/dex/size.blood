@@ -1,0 +1,171 @@
+namespace biopsy.dex
+
+/// Bytes of an entry in the list of fields or methods.
+pub const REFERENCE_SIZE: u64 = 8
+
+const VALUE_ARRAY: u8 = 28
+const VALUE_ANNOTATION: u8 = 29
+const VALUE_NULL: u8 = 30
+const VALUE_BOOLEAN: u8 = 31
+
+/// Values hold only a few values inside each other. A damaged file could claim any number.
+const DEEPEST_VALUE: u64 = 100
+
+/// Counts work: about one for each byte that is read, copied or kept. Real files need less than their
+/// size allows. A file that is made to be slow lets many classes, methods or dex files share a part.
+@derive(Copy)
+pub struct Effort {
+    left: u64
+}
+
+/// What dex files may use beyond what their own size allows. All of them share it.
+@derive(Copy)
+struct Reserve {
+    effort: u64 = 0
+    /// Names in a real app are about as long as the app itself. A small file that repeats long names
+    /// very often would fill the memory.
+    text: u64 = 0
+}
+
+const RESERVE: Reserve = Reserve { effort: 16777216, text: 67108864 }
+
+/// The effort and the bytes of text that one dex file may use before it needs the [Reserve]: a part
+/// for its own size, and its share of all bytes, since it may use what lies in the `sharers` dex files
+/// that have the same bytes.
+fn File.own_share(file: File, sharers: u64) -> u64 { file.size * 8 + file.data.len() * 8 / sharers }
+
+pub fn Effort.spend(mut effort: Effort, amount: u64) fails { biopsy.Failure } {
+    if amount > effort.left { fail biopsy.Failure { message: "the dex files take far too much work for their size" } }
+    effort.left -= amount
+}
+
+/// Moves on behind a constant.
+priv fn skip_value(mut c: Cursor, mut effort: Effort, depth: u64) fails { biopsy.Failure } {
+    effort.spend(1)?
+    if depth == DEEPEST_VALUE { fail biopsy.Failure { message: "a constant holds too many values inside each other" } }
+    let byte = c.byte()?
+    match byte & 31 {
+        // Numbers, and numbers of entries in the lists of the file.
+        0 | 2 | 3 | 4 | 6 | 16 | 17 | 21 | 22 | 23 | 24 | 25 | 26 | 27 => c.skip((byte >> 5).to_u64() + 1)?,
+        VALUE_ARRAY => {
+            for _ in 0..c.uleb()?.to_u64() { skip_value(mut c, mut effort, depth + 1)? }
+        }
+        VALUE_ANNOTATION => {
+            let _ = c.uleb()?
+            for _ in 0..c.uleb()?.to_u64() {
+                let _ = c.uleb()?
+                skip_value(mut c, mut effort, depth + 1)?
+            }
+        }
+        VALUE_NULL | VALUE_BOOLEAN => (),
+        _ => { fail damaged("a constant has an unknown type") }
+    }
+}
+
+/// The first values of the static fields of a class, in the order of the fields.
+@derive(Copy)
+struct StaticValues {
+    cursor: Cursor
+    left: u64
+}
+
+fn File.static_values(file: File, class: ClassDef) -> StaticValues fails { biopsy.Failure } {
+    let cursor = file.cursor(class.values_at)?
+    let left: u64 = if class.values_at == ABSENT { 0 } else { cursor.uleb()?.to_u64() }
+    StaticValues { cursor, left }
+}
+
+/// The size of the next value, `0` once there are no more.
+fn StaticValues.next_size(mut values: StaticValues, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    if values.left == 0 { return 0 }
+    values.left -= 1
+    let start = values.cursor.at
+    skip_value(mut values.cursor, mut effort, 0)?
+    values.cursor.at - start
+}
+
+/// The annotated fields of a class, sorted by their number.
+@derive(Copy)
+struct FieldAnnotations {
+    at: u64 = 0
+    left: u64 = 0
+}
+
+fn File.field_annotations(file: File, class: ClassDef) -> FieldAnnotations fails { biopsy.Failure } {
+    if class.annotations_at == ABSENT { return FieldAnnotations {} }
+    FieldAnnotations { at: class.annotations_at + 16, left: u32_at(file.data, class.annotations_at + 4)?.to_u64() }
+}
+
+/// Says if a field has annotations. The fields have to be asked for in rising order.
+fn FieldAnnotations.cover(
+    mut list: FieldAnnotations,
+    file: File,
+    field: u64,
+    mut effort: Effort,
+) -> bool fails { biopsy.Failure } {
+    while list.left > 0 {
+        effort.spend(1)?
+        let listed = u32_at(file.data, list.at)?
+        if listed == field {
+            let set = u32_at(file.data, list.at + 4)?.to_u64()
+            return set != ABSENT && u32_at(file.data, set)? > 0
+        }
+        if listed > field { return false }
+        list.at += 8
+        list.left -= 1
+    }
+    false
+}
+
+/// Bytes of the code of a method, with its exception handlers but without debug information.
+fn File.code_size(file: File, at: u64, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    let tries = u16_at(file.data, at + 6)?.to_u64()
+    let end = at + 16 + u32_at(file.data, at + 12)?.to_u64() * 2
+    if end > file.data.len() { fail damaged("the code of a method lies outside the file") }
+    if tries == 0 { return end - at }
+    let tries_at = (end + 3) / 4 * 4
+    let handlers_at = tries_at + tries * 8
+    let last = u16_at(file.data, handlers_at - 2)?.to_u64()
+    let c = file.cursor(handlers_at + last)?
+    let count = c.sleb()?.to_i64()
+    let typed = count.abs().to_u64()
+    effort.spend(typed)?
+    for _ in 0..typed {
+        let _ = c.uleb()?
+        let _ = c.uleb()?
+    }
+    if count <= 0 { let _ = c.uleb()? }
+    c.at - at
+}
+
+/// Bytes that a method takes, wherever they lie.
+fn File.method_size(file: File, method: Member, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    let code: u64 = if method.code_at == ABSENT { 0 } else { file.code_size(method.code_at, mut effort)? }
+    method.declared_size + code + REFERENCE_SIZE
+}
+
+/// Bytes that a class takes besides its members.
+fn File.class_frame_size(file: File, class: ClassDef) -> u64 fails { biopsy.Failure } {
+    let size: u64 = 36
+    if class.interfaces_at != ABSENT {
+        let interfaces = u32_at(file.data, class.interfaces_at)?.to_u64()
+        if interfaces > 0 { size += 4 + interfaces * 2 }
+    }
+    if class.annotations_at != ABSENT {
+        size += 16
+        let set = u32_at(file.data, class.annotations_at)?.to_u64()
+        let annotations = if set == ABSENT { 0 } else { u32_at(file.data, set)?.to_u64() }
+        if annotations > 0 { size += 4 + annotations * 4 }
+    }
+    if class.values_at != ABSENT {
+        let c = file.cursor(class.values_at)?
+        let _ = c.uleb()?
+        size += c.at - class.values_at
+    }
+    if class.members_at != ABSENT {
+        let c = file.cursor(class.members_at)?
+        let _ = c.member_counts()?
+        size += c.at - class.members_at
+    }
+    size
+}
