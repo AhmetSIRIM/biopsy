@@ -240,6 +240,21 @@ test "the lines before a damaged entry are made" {
     }
 }
 
+test "a value of an unknown kind is found before the first line" {
+    provide { std.sys.Host } {
+        let group = test_numbers([0, 1, 5])
+        group.push_bytes(test_value(9, 1))
+        let compact = test_numbers([(COMPACT.to_u32() | (9u32 << 8)) << 16, 1])
+        for damaged_entry in [test_entry(1, 0, test_value(9, 1)), test_entry(1, COMPLEX, group), compact] {
+            let entries = test_entry(0, 0, test_value(STRING, 1))
+            entries.push_bytes(damaged_entry)
+            let tables = test_type(0, test_configuration(64, []), 2, test_numbers([0, 16]), entries)
+            let table = Table.read(test_table_around(tables, []))?
+            assert (try table.lines(table.package(.None)?, "string", "default")).is_err()
+        }
+    }
+}
+
 test "damaged tables are refused or read, but never crash" (seed: u64) {
     provide { std.sys.Host } {
         let whole = test_table()

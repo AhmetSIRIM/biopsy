@@ -33,6 +33,15 @@ priv fn read_value(data: [u8], at: u64) -> Value fails { biopsy.Failure } {
     Value { kind: u8_at(data, at + 3)?, data: u32_at(data, at + 4)? }
 }
 
+/// Refuses a value of a kind that does not exist.
+pub fn Value.check(value: Value) fails { biopsy.Failure } {
+    let kind = value.kind
+    let is_plain = kind <= DYNAMIC_ATTRIBUTE || (kind >= INT_DECIMAL && kind <= BOOLEAN)
+    if !is_plain && (kind < COLOR_ARGB8 || kind > COLOR_RGB4) { fail unknown_kind(value) }
+}
+
+priv fn unknown_kind(value: Value) -> biopsy.Failure { damaged("a value has the unknown type ${value.kind}") }
+
 /// Appends a value as apkanalyzer prints it. References stay numbers.
 priv fn push_value(mut out: std.bytes.Bytes, data: [u8], pool: StringPool, value: Value) fails { biopsy.Failure } {
     let bits = value.data
@@ -65,7 +74,7 @@ priv fn push_value(mut out: std.bytes.Bytes, data: [u8], pool: StringPool, value
         COLOR_RGB8 => push_hex(mut out, "#", bits & 0xffffff, 6, .Upper),
         COLOR_ARGB4 => push_hex(mut out, "#", ((bits >> 12) & 0xf000) | short_rgb(bits), 4, .Upper),
         COLOR_RGB4 => push_hex(mut out, "#", short_rgb(bits), 3, .Upper),
-        _ => { fail damaged("a value has the unknown type ${value.kind}") }
+        _ => { fail unknown_kind(value) }
     }
 }
 

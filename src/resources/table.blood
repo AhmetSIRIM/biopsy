@@ -22,6 +22,9 @@ const SPARSE_NUMBERS: u64 = 65536
 const COMPLEX: u16 = 1
 const COMPACT: u16 = 8
 
+/// The size of one value of a group: its name and the value itself.
+const GROUP_ITEM: u64 = 12
+
 const NO_ENTRY: u32 = 0xffffffff
 
 /// A `resources.arsc` file.
@@ -193,12 +196,25 @@ priv fn entry_place(data: [u8], t: TypeTable, index: u64) -> Option<u64> fails {
     if offset == NO_ENTRY { .None } else { .Some(t.entries_at + offset.to_u64()) }
 }
 
-/// Reads all places, so that a damaged table prints nothing. A sparse type stores its entries in any
+priv fn check_entry(data: [u8], place: u64, mut budget: TextBudget) fails { biopsy.Failure } {
+    match read_entry(data, place)?.kind {
+        .Single(value) => value.check()?,
+        .Group { at, count } => {
+            for i in 0..count.to_u64() {
+                budget.spend(GROUP_ITEM)?
+                read_value(data, at + i * GROUP_ITEM + 4)?.check()?
+            }
+        }
+    }
+}
+
+/// Reads all entries, so that a damaged one prints nothing. A sparse type stores its entries in any
 /// order and with a number each. Its places are returned by number, and the last one of a number counts.
-priv fn check_places(data: [u8], t: TypeTable) -> Vec<Option<u64>> fails { biopsy.Failure } {
+priv fn check_entries(data: [u8], t: TypeTable, mut budget: TextBudget) -> Vec<Option<u64>> fails { biopsy.Failure } {
     let numbered: Vec<Option<u64>> = std.Vec.filled(if (t.flags & SPARSE) != 0 { SPARSE_NUMBERS } else { 0 }, .None)
     for i in 0..t.entry_count {
         let place = entry_place(data, t, i)?
+        if place is .Some(at) { check_entry(data, at, mut budget)? }
         if (t.flags & SPARSE) == 0 { continue }
         let number = u16_at(data, t.offsets_at + i * 4)?.to_u64()
         numbered[number] = place
@@ -234,11 +250,12 @@ pub struct Lines {
 pub fn Table.lines(table: Table, package: Package, type_name: str, configuration: str) -> Lines fails { biopsy.Failure } {
     let .Some(strings) = table.strings else { fail damaged("the table has no strings") }
     let entries = table.type_in(package, type_name, configuration)?
+    let checking = TextBudget { left: LONGEST_LISTING }
     Lines {
         data: table.data
         strings: read_pool(table.data, strings)?
         entries
-        numbered: check_places(table.data, entries)?
+        numbered: check_entries(table.data, entries, mut checking)?
         keys: package.keys(table.data)?
         budget: TextBudget { left: LONGEST_LISTING }
         line: std.bytes.Bytes.new()
