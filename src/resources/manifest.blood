@@ -71,6 +71,8 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
             RESOURCE_IDS => { ids = AttributeIds { at: node.at + node.header, count: (node.len - node.header) / 4 } }
             ELEMENT_END => { depth -= 1 }
             ELEMENT_START => {
+                // aapt stops at such an element and goes on with what it has.
+                if !holds_its_attributes(data, node)? { break }
                 depth += 1
                 if depth != 1 && depth != 2 { continue }
                 let element = read_element(data, node)?

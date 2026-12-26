@@ -62,6 +62,14 @@ priv fn read_element(data: [u8], node: Chunk) -> Element fails { biopsy.Failure 
     }
 }
 
+/// Whether the attributes of an element lie inside of it.
+priv fn holds_its_attributes(data: [u8], node: Chunk) -> bool fails { biopsy.Failure } {
+    if node.len - node.header < ATTRIBUTE_SIZE { return false }
+    let from = u16_at(data, node.at + node.header + 8)?.to_u64()
+    let size = u16_at(data, node.at + node.header + 10)?.to_u64()
+    from + size * u16_at(data, node.at + node.header + 12)?.to_u64() <= node.len - node.header
+}
+
 priv fn read_attribute(data: [u8], element: Element, index: u64) -> Attribute fails { biopsy.Failure } {
     let at = element.attributes_at + index * ATTRIBUTE_SIZE
     Attribute {

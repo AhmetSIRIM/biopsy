@@ -181,6 +181,21 @@ test "old apps have permissions that they do not ask for" {
     }
 }
 
+test "permissions end at an element that claims attributes of others" {
+    provide { std.sys.Host } {
+        let camera = test_start(5, [TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }])
+        let greedy = test_start(4, [])
+        greedy[28] = 255
+        greedy[29] = 255
+        let sdk = test_start(4, [TestAttribute { name: 1, kind: INT_DECIMAL, data: 21 }])
+        let nodes: Vec<Vec<u8>> = [test_start(3, []), sdk, test_end(4), camera.clone(), test_end(5), greedy, camera, test_end(5)]
+        let many = nodes.clone()
+        for _ in 0..4000 { many.push(test_start(4, [])) }
+        assert read_permissions(test_document(true, nodes))? == ["android.permission.CAMERA"]
+        assert read_permissions(test_document(true, many))? == ["android.permission.CAMERA"]
+    }
+}
+
 test "end tags without a start tag move the depth below zero" {
     let data = test_document(true, [test_end(10), test_end(10), test_start(3, []), test_start(4, []), test_end(4), test_start(4, []), test_end(4)])
     let expected = """
