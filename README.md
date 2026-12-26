@@ -46,6 +46,8 @@ Different on purpose:
   with odd characters such as NUL.
 - XML that would be longer than 64 MiB as text, or that has far more namespaces than any real file, is
   refused.
+- For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
+  as a second prefix for the same address.
 
 ## License
 

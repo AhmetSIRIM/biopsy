@@ -26,10 +26,23 @@ test "what is missing gets the defaults of apkanalyzer" {
 }
 
 test "text that is not well formed is refused" {
-    let ends: [str; 9] = [
-        "<b>", "</b>", "<b c=\"&\" />", "<b c=\"1\" c=\"2\" />", "<b c=\"<\" />", "<x:b />", "<!-- -->", "]]>", "&no;",
+    let ends: [str; 15] = [
+        "<b>", "</b>", "<b c=\"&\" />", "<b c=\"1\" c=\"2\" />", "<b c=\"<\" />", "<x:b />", "]]>", "&no;",
+        "<!-- -- -->", "<!-- ", "<!DOCTYPE a>", "<![CDATA[ ", "<?xml ?>", "<?a", "<xmlns:b />",
     ]
     for content in ends { assert (try facts("", content)).is_err() }
     assert (try read_facts("$HEADER<a /><b />")).is_err()
     assert (try read_facts("$HEADER")).is_err()
+}
+
+test "comments, CDATA sections and instructions are skipped" {
+    let read = facts("package=\"x.y\"", "<!-- <b> & --><![CDATA[ <b> & ]]><?a <b> & ?><?a?><uses-sdk a:minSdkVersion=\"21\" />")?
+    assert read.min_sdk() == "21"
+    assert read_facts("$HEADER<!-- a --><manifest package=\"x\" /><?a?>")?.application_id == .Some("x")
+}
+
+test "names have a limit" {
+    let longest = "a".repeat(LONGEST_NAME)
+    assert (try facts("", "<$longest />")).is_ok()
+    assert (try facts("", "<a$longest />")).is_err()
 }
