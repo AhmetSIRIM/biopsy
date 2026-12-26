@@ -33,6 +33,7 @@ fn Counter.new() -> Counter {
 
 priv fn Counter.add(mut c: Counter, symbols: [u32]) {
     for symbol in symbols {
+        if c.symbols == BLOCK_SYMBOLS { c.end_block() }
         if symbol < MATCH_FLAG {
             c.literals.freq[symbol.to_u64()] += 1
             c.block_bytes += 1
@@ -43,7 +44,9 @@ priv fn Counter.add(mut c: Counter, symbols: [u32]) {
             c.block_bytes += len
         }
         c.symbols += 1
-        if c.symbols == BLOCK_SYMBOLS { c.end_block() }
+        // A full block that ends with a literal stays open, because it may be the last one. After a
+        // match zlib closes it at once and ends the input with an empty block.
+        if c.symbols == BLOCK_SYMBOLS && symbol >= MATCH_FLAG { c.end_block() }
     }
 }
 
@@ -117,7 +120,7 @@ priv fn meeting(before: [Mark], after: [Mark]) -> Option<(u64, u64)> {
 /// Counts the input from `place` to `stop` and returns where the search stands then. `data` begins
 /// with byte `origin` of the input and reaches far enough around the stretch, see [search].
 ///
-/// The stretches are searched at the same time, each as if it were the start of the input. The
+/// The stretches are searched at the same time, each without a match in progress. The
 /// symbols of two neighbours are joined at a place that both passed. Without such a place the
 /// second one is searched again from where the first one ended.
 priv fn Counter.add_input(
@@ -159,7 +162,11 @@ priv fn Counter.add_input(
 /// Bytes of `data` after `gzip -9`.
 pub fn size(data: [u8]) -> u64 needs { std.tasks.Tasks } {
     let c = Counter.new()
-    let _ = c.add_input(data, 0, Place { at: 0 }, data.len())
+    let place = Place { at: 0 }
+    // In parts, because the symbols of a part take more memory than its bytes.
+    while place.at < data.len() {
+        place = c.add_input(data, 0, place, std.num.min(place.at + STRETCH * std.tasks.Tasks.width(), data.len()))
+    }
     c.finish()
 }
 

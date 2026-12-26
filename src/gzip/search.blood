@@ -80,8 +80,8 @@ priv fn Search.insert(mut s: Search, data: [u8], origin: u64, at: u64) -> u64 {
 /// match no longer than `floor` leaves both as they are.
 ///
 /// zlib tries every earlier string with the same first three bytes. A longer match also has to
-/// share every later group of three bytes, so this follows the group that is rarest and skips
-/// the rest. The match found is the same.
+/// share every later group of three bytes, so this follows the group that was last seen
+/// furthest back and skips the rest. The match found is the same.
 priv fn Search.longest_match(mut s: Search, data: [u8], origin: u64, first: u64, floor: u64, end: u64) -> u64 {
     let at = s.at
     let limit = std.num.min(MAX_MATCH, end - at)
@@ -130,9 +130,15 @@ priv fn Search.longest_match(mut s: Search, data: [u8], origin: u64, first: u64,
         tried += 1
         if !skipping && tried >= NEAR_CANDIDATES && at - candidate >= best {
             skipping = true
+            let steps = MAX_CHAIN
             for k in 1..best - 1 {
                 let next = s.head[hash_at(here, k)].to_u64()
-                while next >= candidate + k { next = s.previous[next & WINDOW_MASK].to_u64() }
+                while next >= candidate + k && steps > 0 {
+                    next = s.previous[next & WINDOW_MASK].to_u64()
+                    steps -= 1
+                }
+                // Following fewer groups is slower and finds the same match.
+                if steps == 0 { break }
                 if next + shift < link + k {
                     link = next
                     shift = k
