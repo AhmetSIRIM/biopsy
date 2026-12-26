@@ -19,21 +19,51 @@ priv fn repeated(piece: [u8], times: u64) -> Vec<u8> {
 
 // The expected sizes come from zlib at level 9.
 test "the size is the one of zlib for every type of block" {
-    assert size([]) == 20
-    assert size(b"a") == 21
-    assert size(repeated(b"ab", 50000)) == 134
-    assert size(noise(100000, 256)) == 100053
-    assert size(noise(100000, 5)) == 34288
-    assert size(repeated(noise(1000, 256), 100)) == 1659
-    assert size(noise(300000, 60)) == 224297
-    let mixed = noise(20000, 256)
-    mixed.push_bytes(repeated(b"ab", 30000))
-    mixed.push_bytes(noise(20000, 3))
-    assert size(mixed) == 26224
+    provide { std.tasks.PoolTasks } {
+        assert size([]) == 20
+        assert size(b"a") == 21
+        assert size(repeated(b"ab", 50000)) == 134
+        assert size(noise(100000, 256)) == 100053
+        assert size(noise(100000, 5)) == 34288
+        assert size(repeated(noise(1000, 256), 100)) == 1659
+        assert size(noise(300000, 60)) == 224297
+        let mixed = noise(20000, 256)
+        mixed.push_bytes(repeated(b"ab", 30000))
+        mixed.push_bytes(noise(20000, 3))
+        assert size(mixed) == 26224
+    }
+}
+
+test "an input searched in several stretches has the size of zlib" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(1200000, 9)
+        data.push_bytes(noise(1100000, 256))
+        assert size(data) == 1643912
+        assert size(repeated(noise(5000, 256), 300)) == 15115
+        assert size(repeated(b"a", 1500000)) == 1488
+    }
+}
+
+test "the last bytes do not match the first string of a moved window" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(65535, 256)
+        for i in 0..100 { data[65274 + i] = data[32768 + i] }
+        assert size(data) == 65515
+        data.push_bytes(noise(400, 256))
+        assert size(data) == 65920
+    }
+}
+
+test "a block that the last literal fills is the last block" {
+    provide { std.tasks.PoolTasks } {
+        let data = noise(16400, 256)
+        let expected: Vec<u64> = [16406, 16407, 16408, 16409, 16410, 16411, 16412, 16413, 16414, 16415, 16416, 16417, 16418, 16421, 16422, 16423, 16424]
+        for i in 0..expected.len() { assert size(data[..16383 + i]) == expected[i] }
+    }
 }
 
 test "a file read in pieces has the size of the whole" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let data = noise(1200000, 9)
         data.push_bytes(noise(1100000, 256))
         std.sys.Fs.write("input", data)?

@@ -141,7 +141,7 @@ priv fn gzip_sizes(data: [u8], entries: [Entry]) -> Vec<i64> needs { std.tasks.T
     }
 }
 
-priv fn gzip_size_of(data: [u8], entry: Entry) -> i64 {
+priv fn gzip_size_of(data: [u8], entry: Entry) -> i64 needs { std.tasks.Tasks } {
     try { biopsy.gzip.size(unpack(data, entry)?).to_i64() } catch { biopsy.Failure { .. } => -1 }
 }
 
