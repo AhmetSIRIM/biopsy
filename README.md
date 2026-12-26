@@ -58,8 +58,9 @@ Different on purpose:
   with odd characters such as NUL.
 - What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
   a manifest with elements inside elements over more than 4096 levels, more than 16 MiB of names behind
-  `manifest permissions`, a resource table with more than 65536 packages, a value longer than 64 MiB and
-  a list of names or values longer than 1 GiB.
+  `manifest permissions`, a resource table with more than 65536 packages, a value longer than 64 MiB, a
+  list of names or values longer than 1 GiB, and a type whose resources share their values so often
+  that more than 1 GiB would be read.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.
 

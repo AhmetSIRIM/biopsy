@@ -37,7 +37,7 @@ struct TextBudget {
 }
 
 pub fn TextBudget.spend(mut budget: TextBudget, len: u64) fails { biopsy.Failure } {
-    if len > budget.left { fail damaged("they use their strings too often") }
+    if len > budget.left { fail damaged("they use their strings or values too often") }
     budget.left -= len
 }
 
