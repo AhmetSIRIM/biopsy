@@ -35,6 +35,22 @@ pub fn commands() -> Vec<Command> {
             help: "Prints the content of a file in the APK."
             switches: [Switch { name: "file", takes_value: true, help: "File path within the APK." }]
         }
+        Command { subject: "dex", verb: "list", help: "Prints a list of dex files in the APK." }
+        Command {
+            subject: "dex"
+            verb: "references"
+            help: "Prints the number of method references in dex files."
+            switches: [Switch { name: "files", takes_value: true, help: "Dex file to include, may be repeated. Default: all." }]
+        }
+        Command {
+            subject: "dex"
+            verb: "packages"
+            help: "Prints the tree of packages, classes, methods and fields."
+            switches: [
+                Switch { name: "defined-only", help: "Only include what the APK defines." }
+                Switch { name: "files", takes_value: true, help: "Dex file to include, may be repeated. Default: all." }
+            ]
+        }
     ]
 }
 
@@ -53,6 +69,9 @@ pub fn Input.optional(input: Input, name: str) -> Option<str> fails { biopsy.Fai
     if values.len() > 1 { fail biopsy.Failure { message: "--$name is given more than once" } }
     values.get_cloned(0)
 }
+
+/// The values of an option that may be repeated.
+pub fn Input.all(input: Input, name: str) -> Vec<str> { [s.1.clone() for s in input.switches if s.0 == name] }
 
 /// The value of an option that has to be there.
 pub fn Input.required(input: Input, name: str) -> str fails { biopsy.Failure } {

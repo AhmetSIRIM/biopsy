@@ -65,6 +65,9 @@ priv fn run(
         "apk download-size" => biopsy.commands.apk_download_size(fd, data, input, mut out)?,
         "files list" => biopsy.commands.files_list(data, input, mut out)?,
         "files cat" => biopsy.commands.files_cat(data, input, mut out)?,
+        "dex list" => biopsy.commands.dex_list(data, input, mut out)?,
+        "dex references" => biopsy.commands.dex_references(data, input, mut out)?,
+        "dex packages" => biopsy.commands.dex_packages(data, input, mut out)?,
         _ => (),
     }
 }

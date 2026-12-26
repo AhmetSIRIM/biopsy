@@ -1,0 +1,53 @@
+namespace biopsy.commands
+
+pub fn dex_list(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    for dex in biopsy.dex.find_dex_files(data, input.apk()?)? {
+        out.write_bytes(dex.name)?
+        out.write_byte('\n')?
+    }
+}
+
+pub fn dex_references(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let found = biopsy.dex.find_dex_files(data, input.apk()?)?
+    for dex in biopsy.dex.select_dex_files(move found, input.all("files"))? {
+        out.write_bytes(biopsy.dex.java_path(dex.name))?
+        out.write_str("\t${dex.method_count}\n")?
+    }
+}
+
+pub fn dex_packages(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let found = biopsy.dex.find_dex_files(data, input.apk()?)?
+    let files = biopsy.dex.select_dex_files(move found, input.all("files"))?
+    let tree = biopsy.dex.PackageTree.read(data, files)?
+    let walk = tree.walk(input.has("defined-only"))
+    while walk.next(tree) is .Some(node) {
+        out.write_with { mut line =>
+            line.push_str(match node.kind { .Package => "P ", .Class => "C ", .Method => "M ", .Field => "F " })
+            line.push_str(if node.removed { "x " } else if node.defined { "d " } else { "r " })
+            line.push_u64(node.defined_methods.to_u64())
+            line.push_byte('\t')
+            line.push_u64(node.methods.to_u64())
+            line.push_byte('\t')
+            if input.human_readable {
+                line.push_str(biopsy.cli.show_size(node.size.to_i64(), true))
+            } else {
+                line.push_u64(node.size)
+            }
+            line.push_byte('\t')
+            walk.push_full_name(tree, mut line)
+            line.push_byte('\n')
+        }?
+    }
+}

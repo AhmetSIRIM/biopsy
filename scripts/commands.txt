@@ -12,3 +12,9 @@ apk file-size
 --human-readable apk file-size
 apk download-size
 --human-readable apk download-size
+dex list
+dex references
+dex references --files classes2.dex
+dex packages
+dex packages --defined-only
+dex packages --files classes.dex

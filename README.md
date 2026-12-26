@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk file-size`, `apk download-size`, `files list` and `files cat`. `biopsy --help` lists them
-with their options.
+So far: `apk file-size`, `apk download-size`, `files list`, `files cat`, `dex list`,
+`dex references` and `dex packages`. `biopsy --help` lists them with their options.
 
 ## The same output
 
@@ -37,6 +37,7 @@ Different on purpose:
 - An unknown command ends with status 1. apkanalyzer prints its help and ends with 0.
 - A missing file is an error for `apk file-size`. apkanalyzer prints `-1` and ends with 0.
 - An APK with encrypted entries or unknown packing methods can still be listed.
+- An entry that cannot be unpacked does not stop the `dex` commands, unless it is called `.dex`.
 - With `--human-readable` the decimal sign is always a point. apkanalyzer uses the one of your
   language.
 
