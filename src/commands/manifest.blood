@@ -11,6 +11,18 @@ priv fn write_line(mut out: std.io.StdoutWriter, line: str) needs { std.sys.Stdi
     out.write_byte('\n')?
 }
 
+/// Writes a binary XML file as text. It is decoded once before, so that a damaged file writes nothing.
+priv fn write_xml(content: [u8], mut out: std.io.StdoutWriter) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let .Some(check) = biopsy.resources.XmlDecoder.new(content)? else {
+        out.write_bytes(content)?
+        return
+    }
+    while check.next()? {}
+    if biopsy.resources.XmlDecoder.new(content)? is .Some(decoder) {
+        while decoder.next()? { out.write_bytes(decoder.piece())? }
+    }
+}
+
 /// The value, or the word that apkanalyzer prints for one that is missing.
 priv fn known(value: Option<str>) -> str { if value is .Some(text) { text.clone() } else { "UNKNOWN" } }
 
@@ -28,7 +40,7 @@ pub fn manifest_print(
     data: [u8],
     mut out: std.io.StdoutWriter,
 ) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
-    out.write_bytes(biopsy.resources.decode_xml(biopsy.archive.read_file(data, MANIFEST)?)?)?
+    write_xml(biopsy.archive.read_file(data, MANIFEST)?, mut out)?
 }
 
 pub fn manifest_permissions(

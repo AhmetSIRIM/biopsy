@@ -178,6 +178,20 @@ test "old apps have permissions that they do not ask for" {
     assert (try permissions([])).is_err()
 }
 
+test "the pieces of a decoded file make up its text" {
+    let data = test_manifest(true)
+    let .Some(decoder) = XmlDecoder.new(data)? else { fail damaged("it is XML") }
+    let whole = std.bytes.Bytes.new()
+    let longest: u64 = 0
+    while decoder.next()? {
+        longest = std.num.max(longest, decoder.piece().len())
+        whole.push_bytes(decoder.piece())
+    }
+    let text = decode_xml(data)?
+    assert std.bytes.eq(whole, text)
+    assert longest < 100
+}
+
 test "one string used very often is refused" {
     let long = "x".repeat(120)
     let pool = test_pool([long.clone()], true)

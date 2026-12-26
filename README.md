@@ -42,6 +42,10 @@ Different on purpose:
   arithmetic overflows there.
 - `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
   as one whose version code is a reference.
+- Damage in a part that a command does not need is not noticed, and permission names are printed
+  with odd characters such as NUL.
+- XML that would be longer than 64 MiB as text, or that has far more namespaces than any real file, is
+  refused.
 
 ## License
 

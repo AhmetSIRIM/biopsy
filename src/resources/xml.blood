@@ -1,7 +1,7 @@
 namespace biopsy.resources
 
 /// No real file comes near these. They keep a damaged one from filling the memory.
-const LONGEST_TEXT: u64 = 268435456
+const LONGEST_TEXT: u64 = 67108864
 const MOST_NAMESPACES: u64 = 256
 
 const NODE_HEADER: u64 = 16
@@ -81,39 +81,42 @@ priv enum Last {
     End
 }
 
-/// Writes XML the way the `XmlBuilder` of the Android tools does. It escapes nothing.
+/// Writes XML the way the `XmlBuilder` of the Android tools does. It escapes nothing. The last line
+/// stays open, because what follows decides how it ends.
 priv struct XmlPrinter {
     out: std.bytes.Bytes
     last: Last = .Nothing
-    depth: u64 = 0
-}
-
-priv fn XmlPrinter.indent(mut p: XmlPrinter) fails { biopsy.Failure } {
-    if p.out.len() + p.depth * 4 > LONGEST_TEXT { fail biopsy.Failure { message: "the XML is too large to print" } }
-    for _ in 0..p.depth { p.out.push_str("    ") }
+    depth: i64 = 0
 }
 
 priv fn XmlPrinter.is_open(p: XmlPrinter) -> bool { p.last is .Start | .Attribute }
 
-/// Puts `ending` in place of the last line break.
-priv fn XmlPrinter.close_line(mut p: XmlPrinter, ending: str) {
-    p.out.truncate(p.out.len() - 1)
-    p.out.push_str(ending)
+/// Ends the last line, with `ending` if a start tag is still open.
+priv fn XmlPrinter.break_line(mut p: XmlPrinter, ending: str) {
+    if p.last is .Nothing { return }
+    p.out.push_str(if p.is_open() { ending } else { "\n" })
+}
+
+priv fn XmlPrinter.indent(mut p: XmlPrinter) fails { biopsy.Failure } {
+    if p.depth > (LONGEST_TEXT / 4).to_i64() { fail too_long() }
+    for _ in 0..std.num.max(p.depth, 0) { p.out.push_str("    ") }
 }
 
 priv fn XmlPrinter.start(mut p: XmlPrinter, name: [u8]) fails { biopsy.Failure } {
-    if !(p.last is .Nothing | .End) { p.close_line(">\n") }
-    if p.depth > 0 { p.out.push_byte('\n') }
+    // The tools close the last tag here even if it is closed already and text came after it.
+    if p.last is .Text { p.out.push_byte('>') }
+    p.break_line(">\n")
+    if p.depth != 0 { p.out.push_byte('\n') }
     p.indent()?
     p.out.push_byte('<')
     p.out.push_bytes(name)
-    p.out.push_byte('\n')
     p.depth += 1
     p.last = .Start
 }
 
 /// Begins an attribute. The value and `end_attribute` follow.
 priv fn XmlPrinter.start_attribute(mut p: XmlPrinter, prefix: [u8], name: [u8]) fails { biopsy.Failure } {
+    p.break_line("\n")
     p.indent()?
     if prefix.len() > 0 {
         p.out.push_bytes(prefix)
@@ -124,29 +127,28 @@ priv fn XmlPrinter.start_attribute(mut p: XmlPrinter, prefix: [u8], name: [u8]) 
 }
 
 priv fn XmlPrinter.end_attribute(mut p: XmlPrinter) {
-    p.out.push_str("\"\n")
+    p.out.push_byte('"')
     p.last = .Attribute
 }
 
 priv fn XmlPrinter.text(mut p: XmlPrinter, text: [u8]) fails { biopsy.Failure } {
-    if p.is_open() { p.close_line(">\n") }
+    p.break_line(">\n")
     p.indent()?
     p.out.push_bytes(text)
-    p.out.push_byte('\n')
     p.last = .Text
 }
 
 priv fn XmlPrinter.end(mut p: XmlPrinter, name: [u8]) fails { biopsy.Failure } {
-    if p.depth > 0 { p.depth -= 1 }
+    p.depth = std.num.max(p.depth, 1) - 1
     let is_group = name.ends_with(b"Layout") || name == b"PreferenceCategory"
     if p.is_open() && !is_group {
-        p.close_line(" />\n")
+        p.out.push_str(" />")
     } else {
-        if p.is_open() { p.close_line(">\n\n") }
+        p.break_line(">\n\n")
         p.indent()?
         p.out.push_str("</")
         p.out.push_bytes(name)
-        p.out.push_str(">\n")
+        p.out.push_byte('>')
     }
     p.last = .End
 }
@@ -195,73 +197,127 @@ priv fn string_at(mut budget: TextBudget, data: [u8], pool: StringPool, index: u
     std.text.from_utf8_lossy(buffer)
 }
 
-/// Turns binary XML into text. As apkanalyzer does, a file that holds something else next to the
-/// XML is returned as it is.
-pub fn decode_xml(data: [u8]) -> Vec<u8> fails { biopsy.Failure } {
+priv fn too_long() -> biopsy.Failure { biopsy.Failure { message: "the XML is too long to print" } }
+
+/// Turns binary XML into text, piece by piece, so that a large file needs little memory.
+pub struct XmlDecoder {
+    data: [u8]
+    document: Document
+    at: u64
+    printer: XmlPrinter
+    written: u64 = 0
+    spaces: Namespaces
+    declared: bool = false
+    budget: TextBudget
+    element: Option<Element> = .None
+    next_attribute: u64 = 0
+    finished: bool = false
+}
+
+/// Starts to decode. `.None` means that the file is not XML alone, and apkanalyzer prints such a
+/// file as it is.
+pub fn XmlDecoder.new(data: [u8]) -> Option<XmlDecoder> fails { biopsy.Failure } {
     let at: u64 = 0
     let chunks: u64 = 0
     while at < data.len() {
         at = read_chunk(data, at)?.end()
         chunks += 1
     }
-    if chunks != 1 { return data.to_vec() }
+    if chunks != 1 { return .None }
     let whole = read_chunk(data, 0)?
-    if whole.kind != XML { return data.to_vec() }
+    if whole.kind != XML { return .None }
     let document = read_document(data, whole)?
-    let printer = XmlPrinter { out: std.bytes.Bytes.with_capacity(data.len() * 2) }
-    printer.out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
-    print_nodes(mut printer, data, document)?
-    let out = std.mem.take(mut printer.out)
-    out.into_vec()
+    .Some(XmlDecoder {
+        data
+        document
+        at: document.nodes_at
+        printer: XmlPrinter { out: std.bytes.Bytes.new() }
+        spaces: Namespaces {}
+        budget: TextBudget {}
+    })
 }
 
-priv fn print_nodes(mut printer: XmlPrinter, data: [u8], document: Document) fails { biopsy.Failure } {
-    let spaces = Namespaces {}
-    let budget = TextBudget {}
-    let declared = false
-    let name = std.bytes.Bytes.new()
-    let uri = std.bytes.Bytes.new()
-    let at = document.nodes_at
-    while at < document.end {
-        let node = read_chunk(data, at)?
-        at = node.end()
-        match node.kind {
-            NAMESPACE_START => {
-                let prefix = string_at(mut budget, data, document.pool, u32_at(data, node.at + NODE_HEADER)?)?
-                spaces.add(string_at(mut budget, data, document.pool, u32_at(data, node.at + NODE_HEADER + 4)?)?, prefix)?
-            }
-            ELEMENT_START => {
-                let element = read_element(data, node)?
-                load_string(mut name, mut budget, data, document.pool, element.name)?
-                printer.start(name)?
-                if !declared && spaces.uris.len() > 0 {
-                    declared = true
-                    for i in biopsy.java.hash_order(spaces.uris) {
-                        printer.start_attribute("xmlns", spaces.prefixes[i])?
-                        printer.out.push_str(spaces.uris[i])
-                        printer.end_attribute()
-                    }
-                }
-                for i in 0..element.attribute_count {
-                    let attribute = read_attribute(data, element, i)?
-                    load_string(mut uri, mut budget, data, document.pool, attribute.namespace_uri)?
-                    load_string(mut name, mut budget, data, document.pool, attribute.name)?
-                    printer.start_attribute(spaces.prefix(uri), name)?
-                    let before = printer.out.len()
-                    if attribute.raw != NO_STRING { push_string(mut printer.out, data, document.pool, attribute.raw)? }
-                    if printer.out.len() == before { push_value(mut printer.out, data, document.pool, attribute.value)? }
-                    printer.end_attribute()
-                }
-            }
-            ELEMENT_END => {
-                load_string(mut name, mut budget, data, document.pool, u32_at(data, node.at + NODE_HEADER + 4)?)?
-                printer.end(name)?
-            }
-            TEXT => {
-                load_string(mut name, mut budget, data, document.pool, u32_at(data, node.at + NODE_HEADER)?)?
-                printer.text(name)?
-            }
-            _ => (),
-        }
+/// The text that the last call of `next` made.
+pub fn XmlDecoder.piece(d: XmlDecoder) -> [u8] { d.printer.out.view_of() }
+
+/// Makes the next piece of text. `false` means that there is no more.
+pub fn XmlDecoder.next(mut d: XmlDecoder) -> bool fails { biopsy.Failure } {
+    d.printer.out.clear()
+    if d.finished { return false }
+    if d.written == 0 { d.printer.out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n") }
+    if d.element is .Some(element) {
+        d.print_attribute(element)?
+    } else if d.at < d.document.end {
+        let node = read_chunk(d.data, d.at)?
+        d.at = node.end()
+        d.print_node(node)?
+    } else {
+        d.finished = true
+        d.printer.break_line("\n")
     }
+    d.written += d.printer.out.len()
+    if d.written > LONGEST_TEXT { fail too_long() }
+    true
+}
+
+priv fn XmlDecoder.string(mut d: XmlDecoder, index: u32) -> std.bytes.Bytes fails { biopsy.Failure } {
+    let text = std.bytes.Bytes.new()
+    load_string(mut text, mut d.budget, d.data, d.document.pool, index)?
+    text
+}
+
+priv fn XmlDecoder.print_node(mut d: XmlDecoder, node: Chunk) fails { biopsy.Failure } {
+    match node.kind {
+        NAMESPACE_START => {
+            let prefix = string_at(mut d.budget, d.data, d.document.pool, u32_at(d.data, node.at + NODE_HEADER)?)?
+            let uri = string_at(mut d.budget, d.data, d.document.pool, u32_at(d.data, node.at + NODE_HEADER + 4)?)?
+            d.spaces.add(uri, prefix)?
+        }
+        ELEMENT_START => {
+            let element = read_element(d.data, node)?
+            d.printer.start(d.string(element.name)?)?
+            if !d.declared && d.spaces.uris.len() > 0 {
+                d.declared = true
+                for i in biopsy.java.hash_order(d.spaces.uris) {
+                    d.printer.start_attribute("xmlns", d.spaces.prefixes[i].clone())?
+                    d.printer.out.push_str(d.spaces.uris[i])
+                    d.printer.end_attribute()
+                }
+            }
+            if element.attribute_count > 0 {
+                d.element = .Some(element)
+                d.next_attribute = 0
+            }
+        }
+        ELEMENT_END => {
+            d.printer.end(d.string(u32_at(d.data, node.at + NODE_HEADER + 4)?)?)?
+        }
+        TEXT => {
+            d.printer.text(d.string(u32_at(d.data, node.at + NODE_HEADER)?)?)?
+        }
+        _ => (),
+    }
+}
+
+priv fn XmlDecoder.print_attribute(mut d: XmlDecoder, element: Element) fails { biopsy.Failure } {
+    let attribute = read_attribute(d.data, element, d.next_attribute)?
+    d.next_attribute += 1
+    if d.next_attribute == element.attribute_count { d.element = .None }
+    let prefix = d.spaces.prefix(d.string(attribute.namespace_uri)?).to_vec()
+    d.printer.start_attribute(prefix, d.string(attribute.name)?)?
+    let before = d.printer.out.len()
+    if attribute.raw != NO_STRING { push_string(mut d.printer.out, d.data, d.document.pool, attribute.raw)? }
+    if d.printer.out.len() == before { push_value(mut d.printer.out, d.data, d.document.pool, attribute.value)? }
+    d.printer.end_attribute()
+}
+
+/// The whole text of a binary XML file.
+pub fn decode_xml(data: [u8]) -> Vec<u8> fails { biopsy.Failure } {
+    let .Some(counted) = XmlDecoder.new(data)? else { return data.to_vec() }
+    while counted.next()? {}
+    let out = std.bytes.Bytes.with_capacity(counted.written)
+    if XmlDecoder.new(data)? is .Some(decoder) {
+        while decoder.next()? { out.push_bytes(decoder.piece()) }
+    }
+    out.into_vec()
 }
