@@ -162,27 +162,51 @@ priv fn XmlPrinter.end(mut p: XmlPrinter, name: [u8]) fails { biopsy.Failure } {
 }
 
 /// The namespaces that were opened so far. apkanalyzer declares them all at the first element and
-/// never forgets one.
-priv struct Namespaces {
+/// never forgets one. `sorted` holds their places in the order of the addresses, for a quick search.
+struct Namespaces {
     uris: Vec<str> = []
     prefixes: Vec<str> = []
+    sorted: Vec<u64> = []
 }
 
-priv fn Namespaces.add(mut spaces: Namespaces, uri: str, prefix: str) fails { biopsy.Failure } {
-    if spaces.uris.find_index({ u => u == uri }) is .Some(i) {
+/// How many addresses come before `uri`.
+priv fn Namespaces.rank(spaces: Namespaces, uri: [u8]) -> u64 {
+    let from: u64 = 0
+    let to = spaces.sorted.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if std.bytes.cmp(spaces.uris[spaces.sorted[middle]], uri) == .Less { from = middle + 1 } else { to = middle }
+    }
+    from
+}
+
+priv fn Namespaces.find(spaces: Namespaces, uri: [u8]) -> Option<u64> {
+    let rank = spaces.rank(uri)
+    if rank == spaces.sorted.len() { return .None }
+    let place = spaces.sorted[rank]
+    if std.bytes.eq(spaces.uris[place], uri) { .Some(place) } else { .None }
+}
+
+pub fn Namespaces.add(mut spaces: Namespaces, uri: str, prefix: str) fails { biopsy.Failure } {
+    if spaces.find(uri) is .Some(i) {
         spaces.prefixes[i] = prefix.clone()
         return
     }
     if spaces.uris.len() == MOST_NAMESPACES { fail damaged("an XML file has too many namespaces") }
+    let rank = spaces.rank(uri)
+    let last = spaces.sorted.len()
+    spaces.sorted.push(last)
+    while last > rank {
+        spaces.sorted[last] = spaces.sorted[last - 1]
+        last -= 1
+    }
+    spaces.sorted[rank] = spaces.uris.len()
     spaces.uris.push(uri.clone())
     spaces.prefixes.push(prefix.clone())
 }
 
-priv fn Namespaces.prefix(spaces: Namespaces, uri: [u8]) -> [u8] from { spaces } {
-    for i in 0..spaces.uris.len() {
-        if std.bytes.eq(spaces.uris[i], uri) { return spaces.prefixes[i] }
-    }
-    ""
+pub fn Namespaces.prefix(spaces: Namespaces, uri: [u8]) -> [u8] from { spaces } {
+    if spaces.find(uri) is .Some(i) { spaces.prefixes[i] } else { "" }
 }
 
 /// Puts a string into `buffer`, or nothing for `NO_STRING`.

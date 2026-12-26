@@ -56,9 +56,10 @@ Different on purpose:
 - `resources xml` does not care what the APK is called. apkanalyzer wants a name that ends in `.apk`.
 - Damage in a part that a command does not need is not noticed, and permission names are printed
   with odd characters such as NUL.
-- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces, a
-  resource table with more than 65536 packages, a value longer than 64 MiB and a list of names or values
-  longer than 1 GiB.
+- What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
+  a manifest with elements inside elements over more than 4096 levels, more than 16 MiB of names behind
+  `manifest permissions`, a resource table with more than 65536 packages, a value longer than 64 MiB and
+  a list of names or values longer than 1 GiB.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.
 

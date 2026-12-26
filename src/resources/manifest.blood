@@ -53,6 +53,8 @@ priv fn Requests.add(mut requests: Requests, name: str, max_sdk: i32) {
     requests.lines.push(line)
 }
 
+priv fn no_root() -> biopsy.Failure { damaged("the manifest has no root element") }
+
 /// Lists the permissions a manifest asks for in the order of its binary XML, implied ones last.
 pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
     let requests = Requests { seen: std.SecureMap.new()? }
@@ -63,10 +65,16 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
     let ids = AttributeIds {}
     let sdk: Option<Element> = .None
     let depth: i64 = 0
+    let opened = false
     let at = document.nodes_at
     while at < document.end {
         let node = read_chunk(data, at)?
         at = node.end()
+        // aapt opens a file only if its first node is sound and something follows it.
+        if !opened && node.kind >= NAMESPACE_START && node.kind <= TEXT {
+            if at == document.end || (node.kind == ELEMENT_START && !holds_its_attributes(data, node)?) { fail no_root() }
+            opened = true
+        }
         match node.kind {
             RESOURCE_IDS => { ids = AttributeIds { at: node.at + node.header, count: (node.len - node.header) / 4 } }
             ELEMENT_END => { depth -= 1 }
@@ -88,6 +96,7 @@ pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails {
             _ => (),
         }
     }
+    if !opened { fail no_root() }
     // Only the last `uses-sdk` counts.
     let target = if sdk is .Some(element) { read_target(mut budget, data, document.pool, ids, element)? } else { 0 }
     requests.add_implied(target)

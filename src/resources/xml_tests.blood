@@ -208,6 +208,23 @@ test "permissions end at an element that claims attributes of others" {
     }
 }
 
+test "a manifest without a root element has no permissions" {
+    provide { std.sys.Host } {
+        let greedy = test_start(3, [])
+        greedy[28] = 255
+        let text = test_node(TEXT, test_numbers([10, 8, 0]))
+        let documents: Vec<Vec<Vec<u8>>> = [[], [text], [greedy, test_end(3)]]
+        for nodes in documents {
+            let body = test_pool(TEST_STRINGS, true)
+            for n in nodes { body.push_bytes(n) }
+            let refused: Option<Vec<str>> = try read_permissions(test_chunk(XML, [], body))
+            assert refused.is_none()
+        }
+        let empty = test_document(true, [test_start(3, []), test_end(3)])
+        assert read_permissions(empty)? == [WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+    }
+}
+
 test "end tags without a start tag move the depth below zero" {
     let data = test_document(true, [test_end(10), test_end(10), test_start(3, []), test_start(4, []), test_end(4), test_start(4, []), test_end(4)])
     let expected = """
@@ -239,6 +256,18 @@ test "the pieces of a decoded file make up its text" {
     let text = decode_xml(data)?
     assert std.bytes.eq(whole, text)
     assert longest < 100
+}
+
+test "a namespace is found among many" {
+    let spaces = Namespaces {}
+    for i in 0..MOST_NAMESPACES { spaces.add("u${i * 7 % MOST_NAMESPACES}", "p$i")? }
+    spaces.add("u7", "other")?
+    assert std.bytes.eq(spaces.prefix("u7"), "other")
+    assert std.bytes.eq(spaces.prefix("u14"), "p2")
+    assert std.bytes.eq(spaces.prefix("u"), "")
+    assert std.bytes.eq(spaces.prefix("v"), "")
+    assert spaces.uris[1] == "u7"
+    assert (try spaces.add("one more", "p")).is_err()
 }
 
 test "one string used very often is refused" {

@@ -10,6 +10,7 @@ const HEADER: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
 const MOST_ATTRIBUTES: u64 = 10000
 const MOST_BINDINGS: u64 = 256
 const LONGEST_NAME: u64 = 1000
+const MOST_LEVELS: u64 = 4096
 
 priv fn invalid(what: str) -> biopsy.Failure { biopsy.Failure { message: "the manifest is not valid as XML text: $what" } }
 
@@ -183,6 +184,7 @@ priv fn Reader.read_tag(mut r: Reader) -> Tag fails { biopsy.Failure } {
         if tag.fields.len() == MOST_ATTRIBUTES { fail invalid("an element has too many attributes") }
         tag.fields.push(r.read_field()?)
     }
+    if r.open.len() == MOST_LEVELS { fail invalid("its elements are nested too deep") }
     r.open.push(tag.name)
     r.check_names(tag)?
     tag
