@@ -223,24 +223,49 @@ pub fn DexFiles.select(mut found: DexFiles, names: [str]) fails { biopsy.Failure
     found.files = selected
 }
 
-/// Lists what one of the dex files declares and uses. The hashes of the names are made with `key`.
+/// Lists what one of the dex files declares and uses, see [File.list].
 fn DexFiles.list(
     found: DexFiles,
     dex: DexFile,
     data: [u8],
+    mut reserve: Reserve,
     key: std.crypto.SipKey,
 ) -> Listing fails { biopsy.Failure } {
-    let company = Company { files: found.files.len(), sharers: dex.sharers }
     let entry = match dex.place {
-        .Whole => { return File.open(data, dex.header_at)?.list(company, key)? }
-        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(company, key)? }
+        .Whole => { return File.open(data, dex.header_at)?.list(dex.sharers, mut reserve, key)? }
+        .Content(at) => { return File.open(found.contents[at], dex.header_at)?.list(dex.sharers, mut reserve, key)? }
         .Entry(e) => e
     }
     if biopsy.archive.stored_content(data, entry)? is .Some(content) {
-        return File.open(content, dex.header_at)?.list(company, key)?
+        return File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, key)?
     }
     let content = biopsy.archive.unpack(data, entry)?
-    File.open(content, dex.header_at)?.list(company, key)?
+    File.open(content, dex.header_at)?.list(dex.sharers, mut reserve, key)?
+}
+
+/// Lists all dex files, several at once.
+fn DexFiles.list_all(
+    found: DexFiles,
+    data: [u8],
+    key: std.crypto.SipKey,
+) -> Vec<Listing> needs { std.tasks.Tasks } fails { biopsy.Failure } {
+    let results = std.tasks.par_map_dynamic(found.files, 1) { dex =>
+        let nothing = Reserve {}
+        try found.list(dex, data, mut nothing, key)
+    }
+    let reserve = RESERVE
+    let listings: Vec<Listing> = Vec.with_capacity(results.len())
+    let at: u64 = 0
+    for result in move results {
+        listings.push(match move result {
+            .Ok(listing) => move listing,
+            // The file may need the reserve. One after the other the files get it in the same order
+            // each time. A file with another fault fails once more.
+            .Err(_) => found.list(found.files[at], data, mut reserve, key)?,
+        })
+        at += 1
+    }
+    listings
 }
 
 /// Writes a path as Java does, without empty parts.

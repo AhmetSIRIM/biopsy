@@ -144,7 +144,7 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     let depth: u64 = 0
     tree.effort.spend(name.len)?
     while dot < end {
-        if depth == DEEPEST_PACKAGE { fail damaged("too many packages inside each other") }
+        if depth == DEEPEST_PACKAGE { fail biopsy.Failure { message: "a class lies in too many packages" } }
         parent = tree.child(parent, .Package, text, Span { at, len: dot - at })?
         at = dot + 1
         dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
@@ -162,16 +162,9 @@ pub fn PackageTree.read(
         std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
     }
     let tree = PackageTree.new(key, found.effort)
-    let results = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, key) }
-    let listings: Vec<Listing> = Vec.with_capacity(results.len())
-    for result in move results {
-        listings.push(match move result {
-            .Ok(listing) => move listing,
-            .Err(e) => { fail e }
-        })
-    }
     // A damaged file ends this before any file costs work for the tree: the size that it claims
     // allows work for which there are no bytes.
+    let listings = found.list_all(data, key)?
     for listing in move listings { tree.add(move listing)? }
     tree.sum()
     tree

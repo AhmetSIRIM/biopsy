@@ -18,22 +18,21 @@ pub struct Effort {
     left: u64
 }
 
-const FREE_EFFORT: u64 = 16777216
-
-/// The dex files that are read together with one.
+/// What dex files may use beyond what their own size allows. All of them share it.
 @derive(Copy)
-struct Company {
-    /// How many there are, with the one itself.
-    files: u64 = 1
-    /// How many dex files share its bytes, also with itself.
-    sharers: u64 = 1
+struct Reserve {
+    effort: u64 = 0
+    /// Names in a real app are about as long as the app itself. A small file that repeats long names
+    /// very often would fill the memory.
+    text: u64 = 0
 }
 
-/// What one dex file may use up: a part for its own size, its share of all bytes, since it may use
-/// what lies in the others, and its share of `free`.
-fn File.fair_share(file: File, company: Company, free: u64) -> u64 {
-    file.size * 8 + file.data.len() * 8 / company.sharers + free / company.files
-}
+const RESERVE: Reserve = Reserve { effort: 16777216, text: 67108864 }
+
+/// The effort and the bytes of text that one dex file may use before it needs the [Reserve]: a part
+/// for its own size, and its share of all bytes, since it may use what lies in the `sharers` dex files
+/// that have the same bytes.
+fn File.own_share(file: File, sharers: u64) -> u64 { file.size * 8 + file.data.len() * 8 / sharers }
 
 pub fn Effort.spend(mut effort: Effort, amount: u64) fails { biopsy.Failure } {
     if amount > effort.left { fail biopsy.Failure { message: "the dex files take far too much work for their size" } }
@@ -43,7 +42,7 @@ pub fn Effort.spend(mut effort: Effort, amount: u64) fails { biopsy.Failure } {
 /// Moves on behind a constant.
 priv fn skip_value(mut c: Cursor, mut effort: Effort, depth: u64) fails { biopsy.Failure } {
     effort.spend(1)?
-    if depth == DEEPEST_VALUE { fail damaged("too many values inside each other") }
+    if depth == DEEPEST_VALUE { fail biopsy.Failure { message: "a constant holds too many values inside each other" } }
     let byte = c.byte()?
     match byte & 31 {
         // Numbers, and numbers of entries in the lists of the file.
