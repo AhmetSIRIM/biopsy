@@ -1,0 +1,214 @@
+namespace biopsy.archive
+
+/// Archives inside archives are opened this many times. An archive can contain itself.
+const DEEPEST_ARCHIVE: u64 = 8
+
+const NONE: u64 = 18446744073709551615
+
+/// What a node of the tree stands for.
+@derive(Copy, Eq)
+pub enum Kind {
+    Folder
+    File
+    /// Not a file: says why the archive above it cannot be opened.
+    Error
+}
+
+/// A file or folder. Folders without an entry of their own are here too.
+pub struct Node {
+    pub kind: Kind
+    pub name: Vec<u8>
+    parent: u64
+    first_child: u64 = NONE
+    next: u64 = NONE
+    linked: bool = false
+    /// Bytes in the archive and after `gzip -9`. `-1` where the archive does not tell.
+    pub packed: i64 = -1
+    pub gzipped: i64 = -1
+}
+
+/// The content of an APK as a tree. The children of a folder come in the order in which Java
+/// lists them, last entry first, since scripts may depend on it.
+pub struct Tree {
+    nodes: Vec<Node>
+}
+
+const ROOT: u64 = 0
+
+/// Reads the tree of an archive. The compressed sizes are counted only if `with_gzip`, because
+/// that means packing every file again.
+pub fn Tree.read(data: [u8], with_gzip: bool) -> Tree needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let tree = Tree { nodes: [Node { kind: .Folder, name: [], parent: NONE, linked: true }] }
+    tree.add_archive(data, ROOT, with_gzip, 0)?
+    tree.sum_folders()
+    tree
+}
+
+/// Finds the child `name` of `parent`, or adds it.
+priv fn Tree.child(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, parent: u64, name: [u8]) -> u64 {
+    let key: Vec<u8> = Vec.with_capacity(name.len() + 8)
+    key.push_u64_le(parent)
+    key.push_bytes(name)
+    if known.get_cloned(key) is .Some(found) { return found }
+    let id = tree.nodes.len()
+    tree.nodes.push(Node { kind: .Folder, name: name.to_vec(), parent })
+    known.insert(move key, id)
+    id
+}
+
+/// Finds the node of a path below `top`, adding what is missing on the way.
+priv fn Tree.locate(mut tree: Tree, mut known: std.SecureMap<Vec<u8>, u64>, top: u64, path: [u8]) -> u64 {
+    let node = top
+    let start: u64 = 0
+    while start < path.len() {
+        let end = path.find_byte(start, path.len(), '/')
+        if end > start { node = tree.child(mut known, node, path[start..end]) }
+        start = end + 1
+    }
+    node
+}
+
+/// Hangs a node below its folder, and the folder below its own, up to the first that is there.
+priv fn Tree.link(mut tree: Tree, start: u64) {
+    let id = start
+    while true {
+        let parent = tree.nodes[id].parent
+        tree.nodes[id].next = tree.nodes[parent].first_child
+        tree.nodes[parent].first_child = id
+        if tree.nodes[parent].linked { return }
+        tree.nodes[parent].linked = true
+        id = parent
+    }
+}
+
+priv fn Tree.add_archive(
+    mut tree: Tree,
+    data: [u8],
+    top: u64,
+    with_gzip: bool,
+    depth: u64,
+) needs { std.sys.Random, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let entries = read_entries(data)?
+    let sizes: Vec<i64> = if with_gzip { gzip_sizes(data, entries) } else { [] }
+    let known: std.SecureMap<Vec<u8>, u64> = std.SecureMap.new()?
+    let stored: Vec<u64> = []
+    let inner: Vec<(u64, u64)> = []
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let id = tree.locate(mut known, top, entry.name(data))
+        if id == top { continue }
+        if !tree.nodes[id].linked {
+            tree.nodes[id].linked = true
+            stored.push(id)
+        }
+        if entry.is_folder(data) { continue }
+        tree.nodes[id].kind = .File
+        tree.nodes[id].packed = entry.packed.to_i64()
+        if with_gzip { tree.nodes[id].gzipped = sizes[i] }
+        if is_archive(tree.nodes[id].name) { inner.push((id, i)) }
+    }
+    for id in stored { tree.link(id) }
+    for (id, i) in inner {
+        if tree.nodes[id].first_child != NONE { continue }
+        try {
+            if depth == DEEPEST_ARCHIVE { fail biopsy.Failure { message: "too many archives inside each other" } }
+            let content = unpack(data, entries[i])?
+            tree.add_archive(content, id, with_gzip, depth + 1)?
+        } catch {
+            biopsy.Failure { message } => { tree.add_error(id, message) }
+            _ => ?
+        }
+    }
+}
+
+priv fn Tree.add_error(mut tree: Tree, parent: u64, message: str) {
+    let id = tree.nodes.len()
+    tree.nodes.push(Node { kind: .Error, name: std.bytes.of_str(message), parent, linked: true, packed: 0, gzipped: 0 })
+    tree.nodes[parent].first_child = id
+}
+
+priv fn is_archive(name: [u8]) -> bool { name.ends_with(b".zip") || name.ends_with(b".apk") || name.ends_with(b".jar") }
+
+/// Metadata of an app bundle stays in the store and is not part of a download.
+priv fn is_downloaded(name: [u8]) -> bool {
+    !name.starts_with(b"BUNDLE-METADATA/") || name.starts_with(b"BUNDLE-METADATA/com.android.tools.build.profiles/")
+        || std.slice.eq(name, b"BUNDLE-METADATA/com.android.tools.build.gradle/app-metadata.properties")
+}
+
+priv fn gzip_sizes(data: [u8], entries: [Entry]) -> Vec<i64> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(entries, 4) { entry =>
+        if entry.is_folder(data) || !is_downloaded(entry.name(data)) { -1 } else { gzip_size_of(data, entry) }
+    }
+}
+
+priv fn gzip_size_of(data: [u8], entry: Entry) -> i64 {
+    try { biopsy.gzip.size(unpack(data, entry)?).to_i64() } catch { biopsy.Failure { .. } => -1 }
+}
+
+/// Lists the nodes from the root down, each folder before its content.
+priv fn Tree.in_order(tree: Tree) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let open: Vec<u64> = [ROOT]
+    let below: Vec<u64> = []
+    while (try open.pop()).ok() is .Some(id) {
+        order.push(id)
+        let child = tree.nodes[id].first_child
+        while child != NONE {
+            below.push(child)
+            child = tree.nodes[child].next
+        }
+        while (try below.pop()).ok() is .Some(child) { open.push(child) }
+    }
+    order
+}
+
+/// Gives every folder the size of its content.
+priv fn Tree.sum_folders(mut tree: Tree) {
+    let order = tree.in_order()
+    order.reverse()
+    for id in order {
+        let packed: i64 = 0
+        let gzipped: i64 = 0
+        let child = tree.nodes[id].first_child
+        if child == NONE { continue }
+        while child != NONE {
+            packed = packed.wrapping_add(tree.nodes[child].packed)
+            gzipped = gzipped.wrapping_add(tree.nodes[child].gzipped)
+            child = tree.nodes[child].next
+        }
+        if tree.nodes[id].packed < 0 { tree.nodes[id].packed = packed }
+        if tree.nodes[id].gzipped < 0 { tree.nodes[id].gzipped = gzipped }
+    }
+}
+
+/// Goes through a tree, each folder before its content.
+pub struct Walk {
+    order: Vec<u64>
+    done: u64 = 0
+    path: std.bytes.Bytes
+    path_lens: Vec<u64>
+}
+
+pub fn Tree.walk(tree: Tree) -> Walk {
+    Walk { order: tree.in_order(), path: std.bytes.Bytes.new(), path_lens: Vec.filled(tree.nodes.len(), 0) }
+}
+
+/// The number of the next node. [Walk.path] is its path until the next call.
+pub fn Walk.next(mut walk: Walk, tree: Tree) -> Option<u64> {
+    if walk.done == walk.order.len() { return .None }
+    let id = walk.order[walk.done]
+    walk.done += 1
+    let kind = tree.nodes[id].kind
+    if id != ROOT {
+        walk.path.truncate(walk.path_lens[tree.nodes[id].parent])
+        walk.path.push_str(if kind is .Error { "/ - Error processing entry: " } else { "/" })
+        walk.path.push_bytes(tree.nodes[id].name)
+    }
+    walk.path_lens[id] = walk.path.len()
+    if kind is .Folder { walk.path.push_byte('/') }
+    .Some(id)
+}
+
+pub fn Walk.path(walk: Walk) -> [u8] { walk.path }
+
+pub fn Tree.node(tree: Tree, id: u64) -> view Node { tree.nodes[id] }

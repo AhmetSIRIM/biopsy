@@ -1,0 +1,136 @@
+namespace biopsy.cli
+
+/// A flag, or an option with a value.
+pub struct Switch {
+    name: str
+    takes_value: bool = false
+    help: str
+}
+
+/// A command such as `files list`, with the names and options of apkanalyzer.
+pub struct Command {
+    subject: str
+    verb: str
+    help: str
+    switches: Vec<Switch> = []
+}
+
+pub fn commands() -> Vec<Command> {
+    [
+        Command { subject: "apk", verb: "file-size", help: "Prints the file size of the APK." }
+        Command { subject: "apk", verb: "download-size", help: "Prints an estimate of the download size of the APK." }
+        Command {
+            subject: "files"
+            verb: "list"
+            help: "Lists all files in the APK."
+            switches: [
+                Switch { name: "raw-size", help: "Show raw sizes of files." }
+                Switch { name: "download-size", help: "Show estimated download sizes of files." }
+                Switch { name: "files-only", help: "Don't include directory entries in output." }
+            ]
+        }
+        Command {
+            subject: "files"
+            verb: "cat"
+            help: "Prints the content of a file in the APK."
+            switches: [Switch { name: "file", takes_value: true, help: "File path within the APK." }]
+        }
+    ]
+}
+
+/// What the person typed after the name of the command.
+pub struct Input {
+    pub human_readable: bool = false
+    switches: Vec<(str, str)> = []
+    files: Vec<str> = []
+}
+
+pub fn Input.has(input: Input, name: str) -> bool { input.switches.any({ s => s.0 == name }) }
+
+/// The value of an option that may be left out.
+pub fn Input.optional(input: Input, name: str) -> Option<str> fails { biopsy.Failure } {
+    let values = [s.1.clone() for s in input.switches if s.0 == name]
+    if values.len() > 1 { fail biopsy.Failure { message: "--$name is given more than once" } }
+    values.get_cloned(0)
+}
+
+/// The value of an option that has to be there.
+pub fn Input.required(input: Input, name: str) -> str fails { biopsy.Failure } {
+    let .Some(value) = input.optional(name)? else { fail biopsy.Failure { message: "--$name is missing" } }
+    value
+}
+
+/// The APK of a command that works on one.
+pub fn Input.apk(input: Input) -> str fails { biopsy.Failure } {
+    if input.files.len() == 0 { fail biopsy.Failure { message: "no APK is given" } }
+    if input.files.len() > 1 { fail biopsy.Failure { message: "this command takes one APK" } }
+    input.files[0].clone()
+}
+
+/// Finds the option that `name` spells, in full or shortened without a doubt.
+priv fn find_switch(command: Command, name: str) -> Switch fails { biopsy.Failure } {
+    let matching: Vec<Switch> = []
+    for s in command.switches {
+        if s.name == name { return s.clone() }
+        if s.name.starts_with(name) { matching.push(s.clone()) }
+    }
+    if matching.len() == 1 { return matching[0].clone() }
+    fail biopsy.Failure {
+        message: if matching.len() == 0 { "unknown option: --$name" } else { "--$name could mean several options" }
+    }
+}
+
+/// Reads the options and files of a command. They may come in any order.
+pub fn parse(command: Command, args: [str]) -> Input fails { biopsy.Failure } {
+    let input = Input {}
+    let i: u64 = 0
+    let only_files = false
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if only_files || arg == "-" || !arg.starts_with("-") {
+            input.files.push(arg.clone())
+            continue
+        }
+        if arg == "--" {
+            only_files = true
+            continue
+        }
+        let body: str = if arg.starts_with("--") { arg[2..].clone() } else { arg[1..].clone() }
+        let equals = body.find("=") ?? body.len()
+        let s = find_switch(command, body[..equals])?
+        let value = ""
+        if equals < body.len() {
+            if !s.takes_value { fail biopsy.Failure { message: "--${s.name} takes no value" } }
+            value = body[equals + 1..].clone()
+        } else if s.takes_value {
+            if i == args.len() { fail biopsy.Failure { message: "--${s.name} needs a value" } }
+            value = args[i].clone()
+            i += 1
+        }
+        input.switches.push((s.name.clone(), value))
+    }
+    input
+}
+
+/// The overview that `biopsy --help` prints.
+pub fn usage() -> str {
+    let out = "Usage: biopsy [--human-readable] <subject> <verb> [options] <apk>\n\nCommands:\n"
+    let all = commands()
+    for c in all {
+        out.push("  ${padded("${c.subject} ${c.verb}", 22)}${c.help}\n")
+        for s in c.switches { out.push("    ${padded(switch_label(s), 20)}${s.help}\n") }
+    }
+    out.push("\nGlobal options, given before the subject:\n")
+    out.push("    ${padded("--human-readable", 20)}Print sizes in human readable format.\n")
+    out.push("    ${padded("--version", 20)}Print the version.\n")
+    out
+}
+
+priv fn switch_label(s: Switch) -> str { if s.takes_value { "--${s.name} <value>" } else { "--${s.name}" } }
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}

@@ -1,0 +1,31 @@
+namespace biopsy.cli
+
+priv fn files_list() -> Command {
+    Command { subject: "files", verb: "list", help: "", switches: [Switch { name: "raw-size", help: "" }, Switch { name: "raw-name", help: "" }, Switch { name: "file", takes_value: true, help: "" }] }
+}
+
+test "options may be shortened, joined with their value and mixed with files" {
+    let input = parse(files_list(), ["--raw-s", "a.apk", "-file=x", "--", "--b"])?
+    assert input.has("raw-size")
+    assert !input.has("raw-name")
+    assert input.required("file")? == "x"
+    assert input.files.len() == 2
+    assert input.files[1] == "--b"
+}
+
+test "an unclear, unknown or unfinished option is refused" {
+    let refused: Vec<str> = ["--raw", "--nope", "--file", "--raw-size=1"]
+    for arg in refused { assert (try parse(files_list(), [arg.clone()])).is_err() }
+    let twice = parse(files_list(), ["--file", "a", "--file", "b"])?
+    assert (try twice.required("file")).is_err()
+}
+
+test "sizes are rounded as Java rounds them" {
+    assert show_size(1024, true) == "1024B"
+    assert show_size(1025, true) == "1KB"
+    assert show_size(1536, true) == "1.5KB"
+    assert show_size(1280, true) == "1.2KB"
+    assert show_size(1048575, true) == "1024KB"
+    assert show_size(-12774751, true) == "-12.2MB"
+    assert show_size(-1, false) == "-1"
+}

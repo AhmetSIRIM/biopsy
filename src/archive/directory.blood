@@ -1,0 +1,224 @@
+namespace biopsy.archive
+
+const END_SIGNATURE: u32 = 0x06054b50
+const END_SIZE: u64 = 22
+const ENTRY_SIGNATURE: u32 = 0x02014b50
+const ENTRY_SIZE: u64 = 46
+const LOCAL_SIGNATURE: u32 = 0x04034b50
+const LOCAL_SIZE: u64 = 30
+const WIDE_LOCATOR_SIGNATURE: u32 = 0x07064b50
+const WIDE_LOCATOR_SIZE: u64 = 20
+const WIDE_END_SIGNATURE: u32 = 0x06064b50
+const WIDE_END_SIZE: u64 = 56
+const WIDE_EXTRA: u16 = 1
+const LONGEST_COMMENT: u64 = 65535
+
+const STORED: u16 = 0
+const DEFLATED: u16 = 8
+
+/// No file in an APK comes near this size. It keeps a zip bomb from filling the memory.
+const LARGEST_FILE: u64 = 1073741824
+
+/// One file or folder of an archive. It points into the archive and copies nothing.
+@derive(Copy)
+pub struct Entry {
+    name_at: u64
+    name_len: u64
+    method: u16
+    encrypted: bool
+    pub packed: u64
+    pub unpacked: u64
+    local_at: u64
+}
+
+pub fn Entry.name(entry: Entry, data: [u8]) -> [u8] { data[entry.name_at..entry.name_at + entry.name_len] }
+
+pub fn Entry.is_folder(entry: Entry, data: [u8]) -> bool {
+    entry.name_len > 0 && data[entry.name_at + entry.name_len - 1] == '/'
+}
+
+priv fn u16_at(data: [u8], at: u64) -> u16 { data[at].to_u16() | (data[at + 1].to_u16() << 8) }
+
+priv fn u32_at(data: [u8], at: u64) -> u32 { u16_at(data, at).to_u32() | (u16_at(data, at + 2).to_u32() << 16) }
+
+priv fn u64_at(data: [u8], at: u64) -> u64 { u32_at(data, at).to_u64() | (u32_at(data, at + 4).to_u64() << 32) }
+
+priv fn broken(what: str) -> biopsy.Failure { biopsy.Failure { message: "not a valid APK or zip file: $what" } }
+
+/// Where the list of entries lies, and how far the archive is moved by bytes in front of it.
+@derive(Copy)
+struct Directory {
+    at: u64
+    len: u64
+    shift: u64
+}
+
+priv fn find_end(data: [u8]) -> u64 fails { biopsy.Failure } {
+    if data.len() < END_SIZE { fail broken("it is too short") }
+    let at = data.len() - END_SIZE
+    let lowest = if at > LONGEST_COMMENT { at - LONGEST_COMMENT } else { 0 }
+    while true {
+        if u32_at(data, at) == END_SIGNATURE && at + END_SIZE + u16_at(data, at + 20).to_u64() <= data.len() { return at }
+        if at == lowest { break }
+        at -= 1
+    }
+    fail broken("the list of files at its end is missing")
+}
+
+priv fn find_directory(data: [u8]) -> Directory fails { biopsy.Failure } {
+    let end = find_end(data)?
+    let len = u32_at(data, end + 12).to_u64()
+    let claimed = u32_at(data, end + 16).to_u64()
+    if end >= WIDE_LOCATOR_SIZE && u32_at(data, end - WIDE_LOCATOR_SIZE) == WIDE_LOCATOR_SIGNATURE {
+        let wide = u64_at(data, end - WIDE_LOCATOR_SIZE + 8)
+        if data.len() >= WIDE_END_SIZE && wide <= data.len() - WIDE_END_SIZE && u32_at(data, wide) == WIDE_END_SIGNATURE {
+            len = u64_at(data, wide + 40)
+            claimed = u64_at(data, wide + 48)
+            end = wide
+        }
+    }
+    if len > end { fail broken("its list of files is longer than the file") }
+    let at = end - len
+    if claimed > at { fail broken("its list of files is not where it should be") }
+    Directory { at, len, shift: at - claimed }
+}
+
+/// Lists the entries of an archive in the order it stores them.
+pub fn read_entries(data: [u8]) -> Vec<Entry> fails { biopsy.Failure } {
+    let directory = find_directory(data)?
+    let entries: Vec<Entry> = []
+    let at = directory.at
+    let end = directory.at + directory.len
+    while at < end {
+        if end - at < ENTRY_SIZE || u32_at(data, at) != ENTRY_SIGNATURE { fail broken("its list of files is damaged") }
+        let name_len = u16_at(data, at + 28).to_u64()
+        let extra_len = u16_at(data, at + 30).to_u64()
+        let comment_len = u16_at(data, at + 32).to_u64()
+        let size = ENTRY_SIZE + name_len + extra_len + comment_len
+        if size > end - at { fail broken("its list of files is damaged") }
+        let entry = Entry {
+            name_at: at + ENTRY_SIZE
+            name_len
+            method: u16_at(data, at + 10)
+            encrypted: (u16_at(data, at + 8) & 1) != 0
+            packed: u32_at(data, at + 20).to_u64()
+            unpacked: u32_at(data, at + 24).to_u64()
+            local_at: u32_at(data, at + 42).to_u64()
+        }
+        let extra_at = at + ENTRY_SIZE + name_len
+        read_wide_sizes(data[extra_at..extra_at + extra_len], mut entry)
+        entry.local_at = (entry.local_at.checked_add(directory.shift)) ?? std.u64.MAX
+        entries.push(entry)
+        at += size
+    }
+    entries
+}
+
+/// Takes the sizes that do not fit into 32 bits from the zip64 field of an entry.
+priv fn read_wide_sizes(extra: [u8], mut entry: Entry) {
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let id = u16_at(extra, at)
+        let len = u16_at(extra, at + 2).to_u64()
+        at += 4
+        if len > extra.len() - at { return }
+        if id == WIDE_EXTRA {
+            let field = extra[at..at + len]
+            let next: u64 = 0
+            if entry.unpacked == std.u32.MAX && next + 8 <= len {
+                entry.unpacked = u64_at(field, next)
+                next += 8
+            }
+            if entry.packed == std.u32.MAX && next + 8 <= len {
+                entry.packed = u64_at(field, next)
+                next += 8
+            }
+            if entry.local_at == std.u32.MAX && next + 8 <= len { entry.local_at = u64_at(field, next) }
+        }
+        at += len
+    }
+}
+
+/// Lends the bytes of an entry as the archive stores them.
+priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
+    let name = std.text.from_utf8_lossy(entry.name(data))
+    if data.len() < LOCAL_SIZE || entry.local_at > data.len() - LOCAL_SIZE { fail broken("$name lies outside the file") }
+    if u32_at(data, entry.local_at) != LOCAL_SIGNATURE { fail broken("$name is not where it should be") }
+    let at = entry.local_at + LOCAL_SIZE + u16_at(data, entry.local_at + 26).to_u64() + u16_at(data, entry.local_at + 28).to_u64()
+    if at > data.len() || entry.packed > data.len() - at { fail broken("$name lies outside the file") }
+    data[at..at + entry.packed]
+}
+
+/// Unpacks one entry.
+pub fn unpack(data: [u8], entry: Entry) -> Vec<u8> fails { biopsy.Failure } {
+    let packed = payload(data, entry)?
+    let name = std.text.from_utf8_lossy(entry.name(data))
+    if entry.encrypted { fail biopsy.Failure { message: "$name is encrypted" } }
+    match entry.method {
+        STORED => packed.to_vec(),
+        DEFLATED => {
+            let options = std.compress.deflate.Options {
+                max_out: LARGEST_FILE
+                max_blocks: std.u64.MAX
+                size_hint: std.num.min(entry.unpacked, entry.packed * 8)
+            }
+            try { std.compress.deflate.inflate(packed, options)? } catch {
+                e => { fail biopsy.Failure { message: "cannot unpack $name: ${unpack_error(e)}" } }
+            }
+        }
+        _ => { fail biopsy.Failure { message: "$name is packed with method ${entry.method}, which Android does not read" } }
+    }
+}
+
+priv fn unpack_error(error: std.compress.deflate.Error) -> str {
+    match error {
+        .OutputTooLarge => "it is larger than 1 GiB",
+        .Truncated => "its data ends too early",
+        .Malformed | .ChecksumMismatch | .BlockLimit | .UnsupportedDictionary => "its data is damaged",
+    }
+}
+
+/// Splits a path into its parts, without empty ones and with `.` and `..` resolved.
+priv fn path_parts(path: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    while start < path.len() {
+        let end = path.find_byte(start, path.len(), '/')
+        let part = path[start..end]
+        start = end + 1
+        if part.len() == 0 || part == b"." { continue }
+        if part == b".." {
+            parts.truncate(std.num.max(parts.len(), 1) - 1)
+        } else {
+            parts.push(part.to_vec())
+        }
+    }
+    parts
+}
+
+priv fn has_path(name: [u8], parts: Vec<Vec<u8>>) -> bool {
+    let start: u64 = 0
+    let matched: u64 = 0
+    while start < name.len() {
+        let end = name.find_byte(start, name.len(), '/')
+        if end > start {
+            if matched == parts.len() || !std.slice.eq(name[start..end], parts[matched]) { return false }
+            matched += 1
+        }
+        start = end + 1
+    }
+    matched == parts.len()
+}
+
+/// Unpacks the file at `path`, which may begin with a slash. Of several with the same path the
+/// last one counts.
+pub fn read_file(data: [u8], path: str) -> Vec<u8> fails { biopsy.Failure } {
+    let parts = path_parts(path)
+    let entries = read_entries(data)?
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if !entries[i].is_folder(data) && has_path(entries[i].name(data), parts) { return unpack(data, entries[i])? }
+    }
+    fail biopsy.Failure { message: "there is no file $path in the APK" }
+}

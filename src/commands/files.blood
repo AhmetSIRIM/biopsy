@@ -1,0 +1,36 @@
+namespace biopsy.commands
+
+pub fn files_list(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let with_raw = input.has("raw-size")
+    let with_download = input.has("download-size")
+    let files_only = input.has("files-only")
+    let tree = biopsy.archive.Tree.read(data, with_download)?
+    let walk = tree.walk()
+    while walk.next(tree) is .Some(id) {
+        let node = tree.node(id)
+        if files_only && node.kind is .Folder { continue }
+        if with_raw {
+            out.write_str(biopsy.cli.show_size(node.packed, input.human_readable))?
+            out.write_byte('\t')?
+        }
+        if with_download {
+            out.write_str(biopsy.cli.show_size(node.gzipped, input.human_readable))?
+            out.write_byte('\t')?
+        }
+        out.write_bytes(walk.path())?
+        out.write_byte('\n')?
+    }
+}
+
+pub fn files_cat(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let path = input.required("file")?
+    out.write_bytes(biopsy.archive.read_file(data, path)?)?
+}

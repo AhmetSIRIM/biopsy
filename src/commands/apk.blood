@@ -1,0 +1,24 @@
+namespace biopsy.commands
+
+pub fn apk_file_size(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let _ = biopsy.archive.read_entries(data)?
+    out.write_str(biopsy.cli.show_size(data.len().to_i64(), input.human_readable))?
+    out.write_byte('\n')?
+}
+
+pub fn apk_download_size(
+    fd: std.os.Fd,
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Fs, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let _ = biopsy.archive.read_entries(data)?
+    if data.len() > biopsy.gzip.MAX_INPUT { fail biopsy.Failure { message: "the APK is larger than 4 GiB" } }
+    let size = biopsy.gzip.size_of_file(fd)?
+    out.write_str(biopsy.cli.show_size(size.to_i64(), input.human_readable))?
+    out.write_byte('\n')?
+}

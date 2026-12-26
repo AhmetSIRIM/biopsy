@@ -1,0 +1,10 @@
+# Blood build output
+.blood/
+/biopsy
+
+# Never commit test inputs
+*.aab
+*.apk
+
+# macOS
+.DS_Store

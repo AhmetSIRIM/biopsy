@@ -1,0 +1,28 @@
+namespace biopsy.cli
+
+const KB: u64 = 1024
+const MB: u64 = 1048576
+
+/// Writes a size as apkanalyzer does, in bytes or rounded to one digit with a unit.
+pub fn show_size(bytes: i64, human_readable: bool) -> str {
+    if !human_readable { return "$bytes" }
+    let sign = if bytes < 0 { "-" } else { "" }
+    let size = if bytes < 0 { bytes.wrapping_neg().to_u64() } else { bytes.to_u64() }
+    if size > MB { return "$sign${tenths(size, MB)}MB" }
+    if size > KB { return "$sign${tenths(size, KB)}KB" }
+    "$sign${size}B"
+}
+
+/// Divides and rounds to one digit. A tie goes to the even digit, as in Java's `DecimalFormat`.
+priv fn tenths(size: u64, unit: u64) -> str {
+    let whole = size / unit
+    let rest = size % unit * 10
+    let digit = rest / unit
+    let left = rest % unit * 2
+    if left > unit || (left == unit && digit % 2 == 1) { digit += 1 }
+    if digit == 10 {
+        whole += 1
+        digit = 0
+    }
+    if digit == 0 { "$whole" } else { "$whole.$digit" }
+}
