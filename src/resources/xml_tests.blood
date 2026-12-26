@@ -167,15 +167,18 @@ test "large numbers keep the digits that Java keeps" {
     assert shown(FLOAT, 0x7f7fffff)? == "340282346638528860000000000000000000000"
 }
 
-priv fn permissions(attributes: Vec<TestAttribute>) -> Vec<str> fails { biopsy.Failure } {
+priv fn permissions(attributes: Vec<TestAttribute>) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
     read_permissions(test_document(true, [test_start(3, []), test_start(5, attributes), test_end(5), test_end(3)]))?
 }
 
 test "old apps have permissions that they do not ask for" {
-    assert read_permissions(test_manifest(true))? == ["android.permission.CAMERA' maxSdkVersion='28"]
-    let camera = TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }
-    assert permissions([camera])? == ["android.permission.CAMERA", WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
-    assert (try permissions([])).is_err()
+    provide { std.sys.Host } {
+        assert read_permissions(test_manifest(true))? == ["android.permission.CAMERA' maxSdkVersion='28"]
+        let camera = TestAttribute { name: 0, raw: 8, kind: STRING, data: 8 }
+        assert permissions([camera])? == ["android.permission.CAMERA", WRITE_STORAGE, READ_PHONE_STATE, READ_STORAGE]
+        let nameless: Option<Vec<str>> = try permissions([])
+        assert nameless.is_none()
+    }
 }
 
 test "end tags without a start tag move the depth below zero" {
@@ -194,7 +197,7 @@ test "end tags without a start tag move the depth below zero" {
 
         """
     assert std.text.from_utf8_lossy(decode_xml(data)?) == expected
-    assert read_permissions(data)?.len() == 3
+    provide { std.sys.Host } { assert read_permissions(data)?.len() == 3 }
 }
 
 test "the pieces of a decoded file make up its text" {
@@ -221,23 +224,25 @@ test "one string used very often is refused" {
 }
 
 test "damaged XML is refused or read, but never crashes" (seed: u64) {
-    let state = seed * 7919 + 1
-    let read: u64 = 0
-    let refused: u64 = 0
-    for round in 0..4000 {
-        let data = test_manifest(round % 2 == 0)
-        for _ in 0..round % 4 + 1 {
-            state = (state * 1103515245 + 12345) & 2147483647
-            let at = (state >> 8) % data.len()
-            state = (state * 1103515245 + 12345) & 2147483647
-            let kind = state >> 28
-            data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { (state >> 16).to_u8() }
+    provide { std.sys.Host } {
+        let state = seed * 7919 + 1
+        let read: u64 = 0
+        let refused: u64 = 0
+        for round in 0..4000 {
+            let data = test_manifest(round % 2 == 0)
+            for _ in 0..round % 4 + 1 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = (state >> 8) % data.len()
+                state = (state * 1103515245 + 12345) & 2147483647
+                let kind = state >> 28
+                data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { (state >> 16).to_u8() }
+            }
+            if round % 5 == 0 { data.truncate((state >> 8) % data.len()) }
+            let decoded: Option<Vec<u8>> = try decode_xml(data)
+            if decoded.is_some() { read += 1 } else { refused += 1 }
+            let _: Option<Vec<str>> = try read_permissions(data)
+            if decoded is .Some(text) { let _ = try biopsy.manifest.read_facts(text) }
         }
-        if round % 5 == 0 { data.truncate((state >> 8) % data.len()) }
-        let decoded: Option<Vec<u8>> = try decode_xml(data)
-        if decoded.is_some() { read += 1 } else { refused += 1 }
-        let _ = try read_permissions(data)
-        if decoded is .Some(text) { let _ = try biopsy.manifest.read_facts(text) }
+        assert read > 0 && refused > 0
     }
-    assert read > 0 && refused > 0
 }

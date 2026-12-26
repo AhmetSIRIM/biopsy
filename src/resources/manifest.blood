@@ -26,20 +26,42 @@ priv struct AttributeIds {
     count: u64 = 0
 }
 
-priv struct Request {
-    name: str
-    max_sdk: i32
+/// The permissions that decide about implied ones.
+const DECIDING: [str; 7] = [
+    WRITE_STORAGE, READ_STORAGE, READ_PHONE_STATE, READ_CONTACTS, WRITE_CONTACTS, READ_CALL_LOG, WRITE_CALL_LOG,
+]
+
+/// The most text of names that is read. No real manifest comes near it.
+const LONGEST_NAMES: u64 = 16777216
+
+/// Collects permissions as they are printed, each line once.
+priv struct Requests {
+    lines: Vec<str> = []
+    seen: std.SecureMap<str, ()>
+    deciding: Vec<str> = []
+    storage_max_sdk: i32 = -1
+}
+
+priv fn Requests.has(requests: Requests, name: str) -> bool { requests.deciding.any({ d => d == name }) }
+
+priv fn Requests.add(mut requests: Requests, name: str, max_sdk: i32) {
+    if name == WRITE_STORAGE { requests.storage_max_sdk = max_sdk }
+    if DECIDING.any({ d => d == name }) && !requests.has(name) { requests.deciding.push(name.clone()) }
+    let line = printed(name, max_sdk)
+    if requests.seen.contains(line) { return }
+    requests.seen.insert(line.clone(), ())
+    requests.lines.push(line)
 }
 
 /// Lists the permissions a manifest asks for in the order of its binary XML, implied ones last.
-pub fn read_permissions(data: [u8]) -> Vec<str> fails { biopsy.Failure } {
-    let requests: Vec<Request> = []
-    let target: i32 = 0
-    let budget = TextBudget {}
+pub fn read_permissions(data: [u8]) -> Vec<str> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let requests = Requests { seen: std.SecureMap.new()? }
+    let budget = TextBudget { left: LONGEST_NAMES }
     let whole = read_chunk(data, 0)?
     if whole.kind != XML { fail damaged("the manifest is not binary XML") }
     let document = read_document(data, whole)?
     let ids = AttributeIds {}
+    let target: i32 = 0
     let depth: i64 = 0
     let at = document.nodes_at
     while at < document.end {
@@ -58,14 +80,14 @@ pub fn read_permissions(data: [u8]) -> Vec<str> fails { biopsy.Failure } {
                 if depth == 2 && tag == "uses-permission" {
                     let name = text_attribute(mut budget, data, document.pool, ids, element, ID_NAME)?
                     if name == "" { fail damaged("a permission has no name") }
-                    requests.push(Request { name, max_sdk: number_attribute(data, ids, element, ID_MAX_SDK)? ?? -1 })
+                    requests.add(name, number_attribute(data, ids, element, ID_MAX_SDK)? ?? -1)
                 }
             }
             _ => (),
         }
     }
-    add_implied(mut requests, target)
-    [listed(r) for r in requests]
+    requests.add_implied(target)
+    requests.lines
 }
 
 /// Finds an attribute by its number.
@@ -90,8 +112,7 @@ priv fn number_attribute(data: [u8], ids: AttributeIds, element: Element, id: u3
     .Some(attribute.value.data.to_i32())
 }
 
-/// The version that decides about implied permissions after an `uses-sdk` element. Code names count
-/// as unreleased, except for the first one that had its own rules.
+/// The version that decides about implied permissions. Code names count unreleased, except for the first one that had its own rules.
 priv fn read_target(mut budget: TextBudget, data: [u8], pool: StringPool, ids: AttributeIds, element: Element, before: i32) -> i32 fails { biopsy.Failure } {
     let target = before
     if number_attribute(data, ids, element, ID_MIN_SDK)? is .Some(min) {
@@ -105,28 +126,17 @@ priv fn read_target(mut budget: TextBudget, data: [u8], pool: StringPool, ids: A
     if name != "" && target == 0 { UNRELEASED_SDK } else { target }
 }
 
-priv fn asks_for(requests: Vec<Request>, name: str) -> bool { requests.any({ r => r.name == name }) }
-
-priv fn add_implied(mut requests: Vec<Request>, target: i32) {
-    let implied: Vec<Request> = []
-    let max_sdk: i32 = -1
-    for r in requests { if r.name == WRITE_STORAGE { max_sdk = r.max_sdk } }
-    let writes_storage = asks_for(requests, WRITE_STORAGE)
-    if target < 4 && !writes_storage { implied.push(Request { name: WRITE_STORAGE, max_sdk: -1 }) }
-    if target < 4 && !asks_for(requests, READ_PHONE_STATE) { implied.push(Request { name: READ_PHONE_STATE, max_sdk: -1 }) }
-    if (target < 4 || writes_storage) && !asks_for(requests, READ_STORAGE) { implied.push(Request { name: READ_STORAGE, max_sdk }) }
-    if target < 16 && asks_for(requests, READ_CONTACTS) && !asks_for(requests, READ_CALL_LOG) {
-        implied.push(Request { name: READ_CALL_LOG, max_sdk: -1 })
-    }
-    if target < 16 && asks_for(requests, WRITE_CONTACTS) && !asks_for(requests, WRITE_CALL_LOG) {
-        implied.push(Request { name: WRITE_CALL_LOG, max_sdk: -1 })
-    }
-    requests.append_move(move implied)
+priv fn Requests.add_implied(mut requests: Requests, target: i32) {
+    if target < 4 && !requests.has(WRITE_STORAGE) { requests.add(WRITE_STORAGE, -1) }
+    if target < 4 && !requests.has(READ_PHONE_STATE) { requests.add(READ_PHONE_STATE, -1) }
+    if requests.has(WRITE_STORAGE) && !requests.has(READ_STORAGE) { requests.add(READ_STORAGE, requests.storage_max_sdk) }
+    if target < 16 && requests.has(READ_CONTACTS) && !requests.has(READ_CALL_LOG) { requests.add(READ_CALL_LOG, -1) }
+    if target < 16 && requests.has(WRITE_CONTACTS) && !requests.has(WRITE_CALL_LOG) { requests.add(WRITE_CALL_LOG, -1) }
 }
 
 /// The name as aapt escapes it. apkanalyzer cuts it out of a line of aapt at a fixed place, so the
 /// last version with the permission sticks to it.
-priv fn listed(request: Request) -> str {
-    let name = request.name.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"")
-    if request.max_sdk == -1 { name } else { "$name' maxSdkVersion='${request.max_sdk}" }
+priv fn printed(name: str, max_sdk: i32) -> str {
+    let escaped = name.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"")
+    if max_sdk == -1 { escaped } else { "$escaped' maxSdkVersion='$max_sdk" }
 }

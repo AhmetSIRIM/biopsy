@@ -47,13 +47,7 @@ pub fn manifest_permissions(
     data: [u8],
     mut out: std.io.StdoutWriter,
 ) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
-    let seen: std.SecureMap<str, ()> = std.SecureMap.new()?
-    let names: Vec<str> = []
-    for name in biopsy.resources.read_permissions(biopsy.archive.read_file(data, MANIFEST)?)? {
-        if seen.contains(name) { continue }
-        seen.insert(name.clone(), ())
-        names.push(name.clone())
-    }
+    let names = biopsy.resources.read_permissions(biopsy.archive.read_file(data, MANIFEST)?)?
     for i in biopsy.java.hash_order(names) { write_line(mut out, names[i])? }
 }
 
