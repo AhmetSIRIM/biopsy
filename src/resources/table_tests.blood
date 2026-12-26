@@ -1,0 +1,331 @@
+namespace biopsy.resources
+
+/// A configuration with single bytes set, given as places and values.
+priv fn test_configuration(size: u32, bytes: [(u64, u8)]) -> Vec<u8> {
+    let fields = std.Vec.filled(size.to_u64(), 0u8)
+    fields[0] = size.to_u8()
+    for b in bytes { fields[b.0] = b.1 }
+    fields
+}
+
+priv fn folder(size: u32, bytes: [(u64, u8)]) -> str fails { biopsy.Failure } {
+    read_configuration(test_configuration(size, bytes), 0)?.folder_name()
+}
+
+test "configurations are called like the folders of a project" {
+    assert folder(28, [])? == "default"
+    assert folder(64, [(19, 0x80), (50, 1)])? == "default"
+    assert folder(64, [(60, 1)])? == ""
+    assert folder(32, [(8, 'p'), (9, 't'), (10, 'B'), (11, 'R'), (24, 21)])? == "pt-rBR-v21"
+    assert folder(28, [(8, 0xad), (9, 0x05)])? == "fil"
+    assert folder(28, [(10, 0xa4), (11, 0x24)])? == "r419"
+    assert folder(48, [(8, 's'), (9, 'r'), (36, 'L'), (37, 'a'), (38, 't'), (39, 'n')])? == "b+sr+Latn"
+    assert folder(64, [(12, 2), (30, 0x58), (31, 2), (14, 0x40), (15, 1), (29, 0x23), (26, 1), (24, 26)])? == "sw600dp-land-car-night-xhdpi-v26.1"
+    assert folder(64, [(28, 0x94), (13, 3), (16, 2), (17, 1), (18, 6), (20, 1)])? == "ldrtl-xlarge-notlong-finger-keyshidden-qwerty-navexposed-nonav-1x0"
+    assert folder(64, [(48, 2), (49, 6), (19, 2)])? == "feminine-round-lowdr-widecg"
+    assert (try folder(24, [])).is_err()
+}
+
+test "the fields of a configuration count only as a whole group" {
+    assert folder(32, [(30, 0x58), (31, 2)])? == "sw600dp"
+    assert folder(31, [(28, 2), (30, 0x58)])? == ""
+    assert folder(35, [(32, 200)])? == ""
+    assert folder(47, [(36, 'L'), (40, 'x')])? == ""
+    assert folder(51, [(48, 2)])? == ""
+    assert folder(52, [(50, 1)])? == "default"
+    assert folder(51, [(50, 1)])? == ""
+}
+
+test "bytes that are not ASCII become question characters in names" {
+    assert folder(48, [(36, 0xc3), (37, 0xa9)])? == "b++\u{fffd}\u{fffd}"
+    assert folder(28, [(8, 'a'), (9, 0x80)])? == "a\u{fffd}"
+}
+
+/// One entry: its key, its flags and what follows its head.
+priv fn test_entry(key: u32, flags: u16, rest: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(8)
+    out.push_u16_le(flags)
+    out.push_u32_le(key)
+    out.push_bytes(rest)
+    out
+}
+
+priv fn test_value(kind: u8, data: u32) -> Vec<u8> { test_numbers([8 | (kind.to_u32() << 24), data]) }
+
+priv fn test_type(flags: u8, configuration: [u8], count: u32, offsets: [u8], entries: [u8]) -> Vec<u8> {
+    let start = 20 + configuration.len().to_u32() + offsets.len().to_u32()
+    let head = test_numbers([1 | (flags.to_u32() << 8), count, start])
+    head.push_bytes(configuration)
+    let body = offsets.to_vec()
+    body.push_bytes(entries)
+    test_chunk(TYPE, head, body)
+}
+
+/// Entries that show every way to store a value, with the keys "one", "two" and "three".
+priv fn test_entries() -> Vec<u8> {
+    let group = test_numbers([0, 3])
+    for item in [(5u32, 1u32), (6u32, 2u32), (5u32, 3u32)] {
+        group.push_u32_le(item.0)
+        group.push_bytes(test_value(INT_DECIMAL, item.1))
+    }
+    let entries = test_entry(0, 0, test_value(STRING, 1))
+    entries.push_bytes(test_numbers([1 | ((COMPACT.to_u32() | (BOOLEAN.to_u32() << 8)) << 16), 1]))
+    entries.push_bytes(test_entry(2, COMPLEX, group))
+    entries
+}
+
+/// A table with the package "app" and the type "string" in three configurations, one for each way
+/// to store where the entries are.
+priv fn test_table() -> Vec<u8> { test_table_of(test_entries(), []) }
+
+/// The same with other entries and with more chunks at the end.
+priv fn test_table_of(entries: [u8], more: [u8]) -> Vec<u8> {
+    let content = test_type(0, test_configuration(64, []), 4, test_numbers([0, NO_ENTRY, 16, 24]), entries)
+    let short: Vec<u8> = []
+    for offset in [6u16, 0xffff, 4, 0] { short.push_u16_le(offset) }
+    content.push_bytes(test_type(SHORT_OFFSETS, test_configuration(64, [(12, 2)]), 4, short, entries))
+    let sparse: Vec<u8> = []
+    for number in [9u16, 6, 3, 4, 9, 0] { sparse.push_u16_le(number) }
+    content.push_bytes(test_type(SPARSE, test_configuration(64, [(12, 1)]), 3, sparse, entries))
+    test_table_around(content, more)
+}
+
+/// A table with these tables of the type "string".
+priv fn test_table_around(tables: [u8], more: [u8]) -> Vec<u8> {
+    let types = test_pool(["string"], false)
+    let content = types.clone()
+    content.push_bytes(test_pool(["one", "two", "three"], true))
+    content.push_bytes(test_chunk(TYPE_SPEC, test_numbers([1, 0]), []))
+    content.push_bytes(tables)
+    let head = test_numbers([127])
+    for i in 0..128 { head.push_u16_le(if i < 3 { b"app"[i].to_u16() } else { 0 }) }
+    head.push_bytes(test_numbers([288, 0, 288 + types.len().to_u32(), 0, 0]))
+    let body = test_pool(["zero", "text"], true)
+    body.push_bytes(test_chunk(PACKAGE, head, content))
+    body.push_bytes(more)
+    test_chunk(TABLE, test_numbers([1]), body)
+}
+
+priv fn names(data: [u8], configuration: str) -> str needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let table = Table.read(data)?
+    let lines = table.lines(table.package(.None)?, "string", configuration)?
+    let out = std.bytes.Bytes.new()
+    while lines.next_name()? { out.push_bytes(lines.line()) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn value(
+    data: [u8],
+    configuration: str,
+    name: str,
+) -> str needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let table = Table.read(data)?
+    let lines = table.lines(table.package(.None)?, "string", configuration)?
+    let out = std.bytes.Bytes.new()
+    while lines.next_value(name)? { out.push_bytes(lines.line()) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn configurations(table: Table, package: Package, kind: str) -> Vec<str> fails { biopsy.Failure } {
+    let found: Vec<str> = []
+    let tables = table.types(package, kind)?
+    while tables.next_configuration()? is .Some(name) { found.push(name) }
+    found
+}
+
+/// A package that has only a name.
+priv fn test_empty_package(name: str) -> Vec<u8> {
+    let head = test_numbers([1])
+    for i in 0..128 { head.push_u16_le(if i < name.len() { name.byte(i).to_u16() } else { 0 }) }
+    head.push_bytes(test_numbers([0, 0, 0, 0, 0]))
+    test_chunk(PACKAGE, head, [])
+}
+
+test "a table gives its packages, configurations and names" {
+    provide { std.sys.Host } {
+        let data = test_table()
+        let table = Table.read(data)?
+        assert table.package_names() == ["app"]
+        assert table.package(.Some("app"))?.name == "app"
+        assert (try table.package(.Some("other"))).is_err()
+        assert configurations(table, table.package(.None)?, "string")? == ["default", "land", "port"]
+        assert (try configurations(table, table.package(.None)?, "color")).is_err()
+        assert names(data, "default")? == "one\ntwo\nthree\n"
+        assert names(data, "land")? == "three\ntwo\none\n"
+        assert names(data, "port")? == "two\none\n"
+        let missing: Option<str> = try names(data, "night")
+        assert missing.is_none()
+    }
+}
+
+test "a table gives the values of a resource" {
+    provide { std.sys.Host } {
+        let data = test_table()
+        assert value(data, "default", "one")? == "text\n"
+        assert value(data, "land", "two")? == "true\n"
+        assert value(data, "default", "three")? == "3, 2\n"
+        assert value(data, "port", "three")? == ""
+    }
+}
+
+test "a package without entries needs no key names" {
+    provide { std.sys.Host } {
+        for count in [0u32, 1] {
+            let tables = test_type(0, test_configuration(64, []), count, test_numbers([0]), test_entries())
+            let data = test_table_around(tables, [])
+            let package = Table.read(data)?.package(.None)?.content.at
+            for i in 0..4 { data[package + 276 + i] = 0 }
+            let listed: Option<str> = try names(data, "default")
+            assert listed == (if count == 0 { .Some("") } else { .None })
+        }
+    }
+}
+
+test "a damaged configuration is found before the first line" {
+    provide { std.sys.Host } {
+        let tables = test_type(0, test_configuration(64, []), 0, [], [])
+        let damaged_type = test_type(0, test_configuration(64, []), 0, [], [])
+        damaged_type[20] = 255
+        tables.push_bytes(damaged_type)
+        let table = Table.read(test_table_around(tables, []))?
+        assert (try table.types(table.package(.None)?, "string")).is_err()
+    }
+}
+
+test "the last value of a name counts, at the place of the first" {
+    let group = test_numbers([7, 8, 1, 5, 8, 2, 0xffffffff, 8, 3, 5, 8, 4, 7, 8, 5, 5, 8, 6])
+    let budget = TextBudget {}
+    let places = group_places(group, 0, 6, mut budget)?
+    assert [u32_at(group, p + 4)? for p in places] == [5, 6, 3]
+    assert group_places(group, 0, 0, mut budget)?.is_empty()
+    assert (try group_places(group, 0, 7, mut budget)).is_err()
+    assert (try group_places(group, 0, 0xffffffff, mut budget)).is_err()
+}
+
+test "a group with a negative number of values is empty" {
+    provide { std.sys.Host } {
+        let entries = test_entry(0, COMPLEX, test_numbers([0, 0xffffffff]))
+        let data = test_table_around(test_type(0, test_configuration(64, []), 1, test_numbers([0]), entries), [])
+        assert names(data, "default")? == "one\n"
+        assert value(data, "default", "one")? == "\n"
+    }
+}
+
+test "a sparse type keeps one place for each number" {
+    provide { std.sys.Host } {
+        let offsets: Vec<u8> = []
+        for i in 0u16..1000 {
+            offsets.push_u16_le(i % 4)
+            offsets.push_u16_le(if i < 996 { 0 } else { 4 })
+        }
+        let data = test_table_around(test_type(SPARSE, test_configuration(64, []), 1000, offsets, test_entries()), [])
+        let table = Table.read(data)?
+        assert table.lines(table.package(.None)?, "string", "default")?.numbered.len() == SPARSE_NUMBERS
+        assert names(data, "default")? == "two\n".repeat(4)
+    }
+}
+
+test "damage in the last places of a type is found before the first line" {
+    provide { std.sys.Host } {
+        for flags in [0u8, SHORT_OFFSETS, SPARSE] {
+            let offsets = std.Vec.filled(8, 0u8)
+            let data = test_table_around(test_type(flags, test_configuration(64, []), 4000, offsets, test_entries()), [])
+            let table = Table.read(data)?
+            assert (try table.lines(table.package(.None)?, "string", "default")).is_err()
+        }
+    }
+}
+
+test "a package without names does not hide the others" {
+    provide { std.sys.Host } {
+        let table = Table.read(test_table_of(test_entries(), test_empty_package("bare")))?
+        assert table.package_names().len() == 2
+        assert configurations(table, table.package(.Some("app"))?, "string")? == ["default", "land", "port"]
+        assert (try configurations(table, table.package(.Some("bare"))?, "string")).is_err()
+    }
+}
+
+test "only whole chunks may follow a table" {
+    provide { std.sys.Host } {
+        let chunk = test_table()
+        chunk.push_bytes(test_chunk(STRING_POOL, [], []))
+        assert Table.read(chunk)?.package_names() == ["app"]
+        let zeros = test_table()
+        zeros.push_bytes([0, 0, 0, 0])
+        let refused: Option<Table> = try Table.read(zeros)
+        assert refused.is_none()
+    }
+}
+
+test "a table may have many packages" {
+    provide { std.sys.Host } {
+        let more: Vec<u8> = []
+        for i in 0..600 { more.push_bytes(test_empty_package("p${i / 2}")) }
+        let names = Table.read(test_table_of(test_entries(), more))?.package_names()
+        assert names.len() == 601
+        let at = names.find_index({ n => n == "p7" }) ?? 0
+        assert names[at + 1] == "p7"
+    }
+}
+
+test "the lines before a damaged entry are made" {
+    provide { std.sys.Host } {
+        for key in [NO_STRING, 9] {
+            let entries = test_entry(0, 0, test_value(STRING, 1))
+            entries.push_bytes(test_entry(key, 0, test_value(STRING, 1)))
+            entries.push_bytes(std.Vec.filled(40, 0u8))
+            let table = Table.read(test_table_of(entries, []))?
+            let package = table.package(.None)?
+            let names = table.lines(package, "string", "default")?
+            assert names.next_name()?
+            assert std.bytes.eq(names.line(), "one\n")
+            assert (try names.next_name()).is_err()
+            let values = table.lines(package, "string", "default")?
+            assert values.next_value("one")?
+            assert std.bytes.eq(values.line(), "text\n")
+            assert (try values.next_value("one")).is_err()
+        }
+    }
+}
+
+test "a value of an unknown kind is found before the first line" {
+    provide { std.sys.Host } {
+        let group = test_numbers([0, 1, 5])
+        group.push_bytes(test_value(9, 1))
+        let compact = test_numbers([(COMPACT.to_u32() | (9u32 << 8)) << 16, 1])
+        for damaged_entry in [test_entry(1, 0, test_value(9, 1)), test_entry(1, COMPLEX, group), compact] {
+            let entries = test_entry(0, 0, test_value(STRING, 1))
+            entries.push_bytes(damaged_entry)
+            let tables = test_type(0, test_configuration(64, []), 2, test_numbers([0, 16]), entries)
+            let table = Table.read(test_table_around(tables, []))?
+            assert (try table.lines(table.package(.None)?, "string", "default")).is_err()
+        }
+    }
+}
+
+test "damaged tables are refused or read, but never crash" (seed: u64) {
+    provide { std.sys.Host } {
+        let whole = test_table()
+        let state = seed * 7919 + 1
+        let read: u64 = 0
+        let refused: u64 = 0
+        for round in 0..4000 {
+            let data = whole.clone()
+            for _ in 0..round % 4 + 1 {
+                state = (state * 1103515245 + 12345) & 2147483647
+                let at = (state >> 8) % data.len()
+                state = (state * 1103515245 + 12345) & 2147483647
+                let kind = state >> 28
+                data[at] = if kind < 3 { 255 } else if kind < 5 { 0 } else { (state >> 16).to_u8() }
+            }
+            if round % 5 == 0 { data.truncate((state >> 8) % data.len()) }
+            for configuration in ["default", "land", "port"] {
+                let listed: Option<str> = try names(data, configuration)
+                if listed.is_some() { read += 1 } else { refused += 1 }
+                let _: Option<str> = try value(data, configuration, "three")
+            }
+        }
+        assert read > 0 && refused > 0
+    }
+}

@@ -18,8 +18,8 @@ blood build biopsy.main -o biopsy
 
 ## Commands
 
-So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat` and every
-`manifest` command. `biopsy --help` lists them with their options.
+So far: `apk summary`, `apk file-size`, `apk download-size`, `files list`, `files cat`, and every
+`manifest` and `resources` command. `biopsy --help` lists them with their options.
 
 ## The same output
 
@@ -48,16 +48,19 @@ Different on purpose:
 - An APK that Java refuses, for example for its file names or for bytes around it, may still be
   read. The same goes for an archive inside it, which apkanalyzer then shows with an error line. The
   sizes of such files can differ.
-- The decimal sign is always a point, in sizes and in XML. apkanalyzer uses the one of your language.
-- In XML a decimal number above 10^19 can, in rare cases, end in another digit, because Java's own
+- The decimal sign is always a point, in sizes, values and XML. apkanalyzer uses the one of your language.
+- A decimal value above 10^19 can, in rare cases, end in another digit, because Java's own
   arithmetic overflows there.
 - `manifest permissions` needs no `aapt`. It also answers for some manifests that `aapt` refuses, such
   as one whose version code is a reference.
+- `resources xml` does not care what the APK is called. apkanalyzer wants a name that ends in `.apk`.
 - Damage in a part that a command does not need is not noticed, and permission names are printed
   with odd characters such as NUL.
 - What no real file has is refused: XML longer than 64 MiB as text or with more than 256 namespaces,
-  a manifest with elements inside elements over more than 4096 levels, and more than 16 MiB of names
-  behind `manifest permissions`.
+  a manifest with elements inside elements over more than 4096 levels, more than 16 MiB of names behind
+  `manifest permissions`, a resource table with more than 65536 packages, a value longer than 64 MiB, a
+  list of names or values longer than 1 GiB, and a type whose resources share their values so often
+  that more than 1 GiB would be read.
 - For the manifest commands, some rare mistakes in the XML text that Java notices are not noticed, such
   as a second prefix for the same address.
 

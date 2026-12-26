@@ -21,3 +21,12 @@ manifest min-sdk
 manifest target-sdk
 manifest permissions
 manifest debuggable
+resources packages
+resources configs --type string
+resources configs --type no-such-type
+resources names --type string --config default
+resources names --type dimen --config default
+resources value --type string --config default --name app_name
+resources value --type string --config no-such-config --name app_name
+resources xml --file AndroidManifest.xml
+resources xml --file resources.arsc

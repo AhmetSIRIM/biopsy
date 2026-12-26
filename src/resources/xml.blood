@@ -36,8 +36,8 @@ struct TextBudget {
     left: u64 = LONGEST_TEXT
 }
 
-priv fn TextBudget.spend(mut budget: TextBudget, len: u64) fails { biopsy.Failure } {
-    if len > budget.left { fail damaged("an XML file uses its strings too often") }
+pub fn TextBudget.spend(mut budget: TextBudget, len: u64) fails { biopsy.Failure } {
+    if len > budget.left { fail damaged("they use their strings or values too often") }
     budget.left -= len
 }
 

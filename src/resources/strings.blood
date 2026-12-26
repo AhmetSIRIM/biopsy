@@ -94,8 +94,13 @@ priv fn push_utf16(mut out: std.bytes.Bytes, data: [u8], start: u64) fails { bio
         units = ((units & 0x7fff) << 16) | u16_at(data, at)?.to_u64()
         at += 2
     }
-    if at > data.len() || units * 2 > data.len() - at { fail damaged("a string ends too early") }
-    let end = at + units * 2
+    push_units(mut out, data, at, units)?
+}
+
+priv fn push_units(mut out: std.bytes.Bytes, data: [u8], start: u64, units: u64) fails { biopsy.Failure } {
+    if start > data.len() || units * 2 > data.len() - start { fail damaged("a string ends too early") }
+    let at = start
+    let end = start + units * 2
     while at < end {
         let unit = u16_at(data, at)?.to_u32()
         at += 2

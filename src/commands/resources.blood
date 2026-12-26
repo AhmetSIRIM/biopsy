@@ -1,0 +1,72 @@
+namespace biopsy.commands
+
+const TABLE_FILE: str = "resources.arsc"
+
+pub fn resources_packages(
+    data: [u8],
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let content = biopsy.archive.read_file(data, TABLE_FILE)?
+    for name in biopsy.resources.Table.read(content)?.package_names() { write_line(mut out, name)? }
+}
+
+pub fn resources_configs(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let kind = input.required("type")?
+    let content = biopsy.archive.read_file(data, TABLE_FILE)?
+    let table = biopsy.resources.Table.read(content)?
+    let package = table.package(input.optional("package")?)?
+    let types = table.types(package, kind)?
+    while types.next_configuration()? is .Some(name) { write_line(mut out, name)? }
+}
+
+pub fn resources_names(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let kind = input.required("type")?
+    let configuration = input.required("config")?
+    let content = biopsy.archive.read_file(data, TABLE_FILE)?
+    let table = biopsy.resources.Table.read(content)?
+    let lines = table.lines(table.package(input.optional("package")?)?, kind, configuration)?
+    while lines.next_name()? { out.write_bytes(lines.line())? }
+}
+
+pub fn resources_value(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Random, std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let kind = input.required("type")?
+    let configuration = input.required("config")?
+    let name = input.required("name")?
+    let content = biopsy.archive.read_file(data, TABLE_FILE)?
+    let table = biopsy.resources.Table.read(content)?
+    let lines = table.lines(table.package(input.optional("package")?)?, kind, configuration)?
+    while lines.next_value(name)? { out.write_bytes(lines.line())? }
+}
+
+/// Whether apkanalyzer takes the file for binary XML: the manifest and the files under `res`, but not
+/// those in `res/raw`.
+priv fn is_xml_path(path: str) -> bool {
+    let parts = [p.clone() for p in path.replace("\\", "/").split("/") if p != ""]
+    if parts.len() == 1 { return parts[0] == MANIFEST }
+    parts.len() > 1 && parts[0] == "res" && parts[1] != "raw" && parts[parts.len() - 1].ends_with(".xml")
+}
+
+/// Prints a binary XML file as text.
+pub fn resources_xml(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
+    let path = input.required("file")?
+    let content = biopsy.archive.read_file(data, path)?
+    let is_binary = content.len() >= 2 && content[0] == 3 && content[1] == 0
+    if !is_binary || !is_xml_path(path) { fail biopsy.Failure { message: "$path is not a binary XML file" } }
+    write_xml(content, mut out)?
+}
