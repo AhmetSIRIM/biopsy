@@ -1,0 +1,14 @@
+# Commands that scripts/compare.sh runs on every APK.
+files list
+files list --files-only
+files list --raw-size
+files list --raw-size --download-size
+--human-readable files list --raw-size --files-only
+files cat --file AndroidManifest.xml
+files cat --file /res/../resources.arsc
+files cat --file classes.dex
+files cat --file no/such/file
+apk file-size
+--human-readable apk file-size
+apk download-size
+--human-readable apk download-size

@@ -1,0 +1,13 @@
+# The APKs that scripts/compare.sh reads: SHA-256, name, address.
+7c5443c22d6d62c67dfe80df33ea9161ff0fa440f92590bcb45d7008b57613ed calculator https://github.com/FossifyOrg/Calculator/releases/download/1.4.0/calculator-10-foss-release.apk
+fa091c91912c0d56ec3553394fac4158f9a9d178e93bcbb35419601d788cb528 aegis https://github.com/beemdevelopment/Aegis/releases/download/v3.4.3/aegis-v3.4.3.apk
+d1c5e82481cfb1b3506c64da61c8788a94d2549ab6af5e007b8409322743d866 thunderbird https://github.com/thunderbird/thunderbird-android/releases/download/THUNDERBIRD_26_1/thunderbird-26.1.apk
+0ab2b9b5103bd3173cb4540f9a2fe660d93a44ac17254e7d13b26d1d8f012192 newpipe https://github.com/TeamNewPipe/NewPipe/releases/download/v0.29.3/NewPipe_v0.29.3.apk
+cb19c237f3bd1b4e7bec7dfe594cc8faa90158883dc8a1119be57d036d2ffd4f davx5 https://github.com/bitfireAT/davx5-ose/releases/download/v4.5.24.1-ose/davx5-405240100-4.5.24.1-ose-release.apk
+efef094716f236465324cdda173f337aa630903ae9784eac7511e1b607c6a1ab tusky https://github.com/tuskyapp/Tusky/releases/download/v29.0/133.apk
+a377173a87f39f39a02e811c85b4fcc4e8ef8abc74dbb0d914172784154c2980 uhabits-debug https://github.com/iSoron/uhabits/releases/download/v2.3.2/loop-2.3.2-debug.apk
+aa46102d17fdc0786ac685023762a03a8acb8425b826b07bed3b0ac4b7a1ed9d jellyfin-debug https://github.com/jellyfin/jellyfin-android/releases/download/v2.7.3/jellyfin-android-v2.7.3-libre-debug.apk
+72fdb596045116bf5ba1b5bdf5b26fddb9acc0bd074ad9f2da9eb0ae85e83a4e termux https://github.com/termux/termux-app/releases/download/v0.118.3/termux-app_v0.118.3%2Bgithub-debug_arm64-v8a.apk
+daae621da9add3677046503fb13f65c256debd28923a702afee11d19a5e67fbc streetcomplete https://github.com/streetcomplete/StreetComplete/releases/download/v65.1/StreetComplete-v65.1.apk
+67723d7ff7f45f4ba56e92ee4021f525ef979a03a2e53f38c1b2a72085c5b5b7 element-x https://github.com/element-hq/element-x-android/releases/download/v26.12.3/app-fdroid-arm64-v8a-release-signed.apk
+0656d28820c101f5b2fbce56623a42eda8237ba3c06d5011f59226fedc69b48e bitwarden https://github.com/bitwarden/android/releases/download/v2026.12.0-bwpm/com.x8bit.bitwarden.apk
