@@ -6,8 +6,10 @@ const TYPE_SPEC: u16 = 0x0202
 
 const PACKAGE_NAME_UNITS: u64 = 128
 
-/// A package is numbered with one byte.
+/// No real table comes near these. They keep the work on a damaged one small.
 const MOST_PACKAGES: u64 = 256
+const LONGEST_LISTING: u64 = 1073741824
+const LONGEST_LINE: u64 = 67108864
 
 /// The bits of a type that say how it stores where its entries are.
 const SPARSE: u8 = 1
@@ -128,9 +130,10 @@ pub fn Table.package_names(table: Table) -> Vec<str> { [p.name.clone() for p in 
 priv fn Table.types(table: Table, package: Package, name: str) -> Vec<TypeTable> fails { biopsy.Failure } {
     let data = table.data
     let budget = TextBudget {}
+    let types = package.types
     let id: u32 = 0
-    while id < package.types.count && string_at(mut budget, data, package.types, id)? != name { id += 1 }
-    if id == package.types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
+    while id < types.count && string_at(mut budget, data, types, id)? != name { id += 1 }
+    if id == types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
     id += 1
     let found: Vec<TypeTable> = []
     let declared = false
@@ -209,50 +212,82 @@ priv fn read_entry(data: [u8], at: u64) -> Entry fails { biopsy.Failure } {
     Entry { key, kind: .Group { at: at + 16, count: u32_at(data, at + 12)? } }
 }
 
-/// Appends the names of all resources of a type in one configuration, a line for each.
-pub fn Table.push_names(
-    table: Table,
-    package: Package,
-    type_name: str,
-    configuration: str,
-    mut out: std.bytes.Bytes,
-) fails { biopsy.Failure } {
-    let budget = TextBudget {}
-    for at in entry_places(table.data, table.type_in(package, type_name, configuration)?)? {
-        let before = out.len()
-        push_string(mut out, table.data, package.keys, read_entry(table.data, at)?.key)?
-        out.push_byte('\n')
-        budget.spend(out.len() - before)?
+/// Makes the lines of `resources names` or `resources value`, so that only one is in memory.
+pub struct Lines {
+    data: [u8]
+    strings: StringPool
+    keys: StringPool
+    places: Vec<u64>
+    next_place: u64 = 0
+    budget: TextBudget
+    line: std.bytes.Bytes
+}
+
+/// Prepares the lines for a type in one configuration.
+pub fn Table.lines(table: Table, package: Package, type_name: str, configuration: str) -> Lines fails { biopsy.Failure } {
+    Lines {
+        data: table.data
+        strings: table.strings
+        places: entry_places(table.data, table.type_in(package, type_name, configuration)?)?
+        keys: package.keys
+        budget: TextBudget { left: LONGEST_LISTING }
+        line: std.bytes.Bytes.new()
     }
 }
 
-/// Appends the values of the resource called `name`. There is a line for each entry with that name.
-pub fn Table.push_values(
-    table: Table,
-    package: Package,
-    type_name: str,
-    configuration: str,
-    name: str,
-    mut out: std.bytes.Bytes,
-) needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
-    let budget = TextBudget {}
-    let key = std.bytes.Bytes.new()
-    for at in entry_places(table.data, table.type_in(package, type_name, configuration)?)? {
-        let entry = read_entry(table.data, at)?
-        load_string(mut key, mut budget, table.data, package.keys, entry.key)?
-        if !std.bytes.eq(key, name) { continue }
+/// The line that the last call of `next_name` or `next_value` made, with its line break.
+pub fn Lines.line(lines: Lines) -> [u8] { lines.line.view_of() }
+
+priv fn Lines.next_entry(mut lines: Lines) -> Option<Entry> fails { biopsy.Failure } {
+    if lines.next_place == lines.places.len() { return .None }
+    lines.next_place += 1
+    .Some(read_entry(lines.data, lines.places[lines.next_place - 1])?)
+}
+
+/// Moves to the name of the next resource. `false` means that there is no more.
+pub fn Lines.next_name(mut lines: Lines) -> bool fails { biopsy.Failure } {
+    let .Some(entry) = lines.next_entry()? else { return false }
+    lines.line.clear()
+    push_string(mut lines.line, lines.data, lines.keys, entry.key)?
+    lines.line.push_byte('\n')
+    lines.budget.spend(lines.line.len())?
+    true
+}
+
+/// Moves to the value of the next resource called `name`. `false` means that there is no more.
+pub fn Lines.next_value(mut lines: Lines, name: str) -> bool needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+    let other_key: Option<u32> = .None
+    while lines.next_entry()? is .Some(entry) {
+        if other_key == .Some(entry.key) { continue }
+        lines.line.clear()
+        if entry.key != NO_STRING { push_string(mut lines.line, lines.data, lines.keys, entry.key)? }
+        lines.budget.spend(lines.line.len())?
+        if !std.bytes.eq(lines.line, name) {
+            other_key = .Some(entry.key)
+            continue
+        }
+        lines.line.clear()
         match entry.kind {
-            .Single(value) => table.push_table_value(mut out, mut budget, value)?,
-            .Group { at: first, count } => {
-                let values = read_group(table.data, first, count, mut budget)?
+            .Single(value) => lines.push_table_value(value)?,
+            .Group { at, count } => {
+                let values = read_group(lines.data, at, count, mut lines.budget)?
                 for i in 0..values.len() {
-                    if i > 0 { out.push_str(", ") }
-                    table.push_table_value(mut out, mut budget, values[i])?
+                    if i > 0 { lines.line.push_str(", ") }
+                    lines.push_table_value(values[i])?
                 }
             }
         }
-        out.push_byte('\n')
+        lines.line.push_byte('\n')
+        lines.budget.spend(lines.line.len())?
+        return true
     }
+    false
+}
+
+priv fn Lines.push_table_value(mut lines: Lines, value: Value) fails { biopsy.Failure } {
+    if value.kind == STRING && value.data >= lines.strings.count { fail damaged("string ${value.data} is missing") }
+    push_value(mut lines.line, lines.data, lines.strings, value)?
+    if lines.line.len() > LONGEST_LINE { fail damaged("a value is too long") }
 }
 
 /// Reads the values of an array, a style or a plural. A name that comes again replaces the first value.
@@ -277,16 +312,4 @@ priv fn read_group(
         }
     }
     values
-}
-
-priv fn Table.push_table_value(
-    table: Table,
-    mut out: std.bytes.Bytes,
-    mut budget: TextBudget,
-    value: Value,
-) fails { biopsy.Failure } {
-    if value.kind == STRING && value.data >= table.strings.count { fail damaged("string ${value.data} is missing") }
-    let before = out.len()
-    push_value(mut out, table.data, table.strings, value)?
-    budget.spend(out.len() - before)?
 }

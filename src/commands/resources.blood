@@ -31,9 +31,8 @@ pub fn resources_names(
     let configuration = input.required("config")?
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
     let table = biopsy.resources.Table.read(content)?
-    let lines = std.bytes.Bytes.new()
-    table.push_names(table.package(input.optional("package")?)?, kind, configuration, mut lines)?
-    out.write_bytes(lines)?
+    let lines = table.lines(table.package(input.optional("package")?)?, kind, configuration)?
+    while lines.next_name()? { out.write_bytes(lines.line())? }
 }
 
 pub fn resources_value(
@@ -46,9 +45,8 @@ pub fn resources_value(
     let name = input.required("name")?
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
     let table = biopsy.resources.Table.read(content)?
-    let lines = std.bytes.Bytes.new()
-    table.push_values(table.package(input.optional("package")?)?, kind, configuration, name, mut lines)?
-    out.write_bytes(lines)?
+    let lines = table.lines(table.package(input.optional("package")?)?, kind, configuration)?
+    while lines.next_value(name)? { out.write_bytes(lines.line())? }
 }
 
 /// Prints a binary XML file as text. Only the manifest and the files under `res` are binary XML, and
@@ -64,5 +62,5 @@ pub fn resources_xml(
     let expected = if parts.len() == 1 { parts[0] == MANIFEST } else { parts.len() > 1 && parts[0] == "res" && parts[1] != "raw" }
     let is_binary = content.len() >= 2 && content[0] == 3 && content[1] == 0
     if !expected || !path.ends_with(".xml") || !is_binary { fail biopsy.Failure { message: "$path is not a binary XML file" } }
-    out.write_bytes(biopsy.resources.decode_xml(content)?)?
+    write_xml(content, mut out)?
 }

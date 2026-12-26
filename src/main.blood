@@ -11,6 +11,8 @@ pub fn main() -> u8 {
             0
         } catch {
             Failure { message } => {
+                // The lines before the damage are printed too, as with apkanalyzer.
+                if (try out.flush()).is_err() { report("the output cannot be written") }
                 report(message)
                 1
             }

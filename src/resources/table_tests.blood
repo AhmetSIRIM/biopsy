@@ -62,8 +62,10 @@ priv fn test_entries() -> Vec<u8> {
 
 /// A table with the package "app" and the type "string" in three configurations, one for each way
 /// to store where the entries are.
-priv fn test_table() -> Vec<u8> {
-    let entries = test_entries()
+priv fn test_table() -> Vec<u8> { test_table_of(test_entries()) }
+
+/// The same with other entries.
+priv fn test_table_of(entries: [u8]) -> Vec<u8> {
     let types = test_pool(["string"], false)
     let keys = test_pool(["one", "two", "three"], true)
     let content = types.clone()
@@ -85,9 +87,10 @@ priv fn test_table() -> Vec<u8> {
 }
 
 priv fn names(data: [u8], configuration: str) -> str fails { biopsy.Failure } {
-    let out = std.bytes.Bytes.new()
     let table = Table.read(data)?
-    table.push_names(table.package(.None)?, "string", configuration, mut out)?
+    let lines = table.lines(table.package(.None)?, "string", configuration)?
+    let out = std.bytes.Bytes.new()
+    while lines.next_name()? { out.push_bytes(lines.line()) }
     std.text.from_utf8_lossy(out)
 }
 
@@ -96,9 +99,10 @@ priv fn value(
     configuration: str,
     name: str,
 ) -> str needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
-    let out = std.bytes.Bytes.new()
     let table = Table.read(data)?
-    table.push_values(table.package(.None)?, "string", configuration, name, mut out)?
+    let lines = table.lines(table.package(.None)?, "string", configuration)?
+    let out = std.bytes.Bytes.new()
+    while lines.next_value(name)? { out.push_bytes(lines.line()) }
     std.text.from_utf8_lossy(out)
 }
 
@@ -123,6 +127,27 @@ test "a table gives the values of a resource" {
         assert value(data, "land", "two")? == "true\n"
         assert value(data, "default", "three")? == "3, 2\n"
         assert value(data, "port", "three")? == ""
+    }
+}
+
+test "the lines before a damaged entry are made" {
+    provide { std.sys.Host } {
+        for key in [8u32, 9] {
+            let entries = test_entry(0, 0, test_value(STRING, 1))
+            entries.push_bytes(test_entry(key, 0, test_value(STRING, 1)))
+            entries.push_bytes(std.Vec.filled(40, 0u8))
+            let table = Table.read(test_table_of(entries))?
+            let package = table.package(.None)?
+            let names = table.lines(package, "string", "default")?
+            assert names.next_name()?
+            assert std.bytes.eq(names.line(), "one\n")
+            assert (try names.next_name()).is_err()
+            let values = table.lines(package, "string", "default")?
+            assert values.next_value("one")?
+            assert std.bytes.eq(values.line(), "text\n")
+            let next: Option<bool> = try values.next_value("one")
+            assert next.is_none()
+        }
     }
 }
 
