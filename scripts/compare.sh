@@ -2,7 +2,8 @@
 # Runs the same commands with biopsy and with apkanalyzer and compares output and exit status.
 #
 # JOBS is the number of commands to run at once. If CACHE names a folder, the answers of apkanalyzer
-# are kept there and used again for the same version of it, the same APK and the same command.
+# are kept there and used again for the same version of it, the same APK and the same command. Do
+# not change an APK during a run. Failures and commands with --proguard options are never kept.
 set -euo pipefail
 
 usage="usage: compare.sh BIOPSY APKANALYZER APK..."
@@ -18,7 +19,7 @@ checksum() { shasum -a 256 "$@" | cut -d ' ' -f 1; }
 
 # Leaves the output of apkanalyzer in the file "theirs" of a folder, and its status in "status".
 ask_reference() {
-  local dir="$1" apk="$2" line="$3" key="$4" status=0
+  local dir="$1" apk="$2" line="$3" key="$4" status=0 entry
   local -a words
   read -ra words <<<"${line}"
   # The answer to a command that reads other files depends on more than the key.
@@ -34,11 +35,13 @@ ask_reference() {
   fi
   "${APKANALYZER}" "${words[@]}" "${apk}" >"${dir}/theirs" 2>"${dir}/theirs.err" || status=$?
   echo "${status}" >"${dir}/status"
-  # Any other status means that something stopped it, which is no answer.
-  if [[ -n "${key}" ]] && ((status <= 1)); then
-    mkdir -p "${key}"
-    cp "${dir}/theirs" "${key}"
-    cp "${dir}/status" "${key}"
+  # A failure may come from a broken Java setup, which is no answer.
+  if [[ -n "${key}" ]] && ((status == 0)); then
+    mkdir -p "${CACHE}"
+    entry="$(mktemp -d "${CACHE}/new.XXXXXX")"
+    cp "${dir}/theirs" "${dir}/status" "${entry}"
+    # In one step, so that no other run sees half an answer.
+    mv "${entry}" "${key}"
   fi
 }
 
@@ -62,12 +65,14 @@ compare_one() {
 }
 export -f checksum ask_reference compare_one
 
-version="$(checksum "$(dirname "${APKANALYZER}")/../source.properties")"
+version=""
+if [[ -n "${CACHE}" ]]; then version="$(checksum "$(dirname "${APKANALYZER}")/../source.properties")"; fi
 for apk in "$@"; do
-  key="${version} $(checksum "${apk}")"
+  key="none" # Not empty, because the xargs of macOS drops empty words.
+  if [[ -n "${CACHE}" ]]; then key="${version} $(checksum "${apk}")"; fi
   while read -r line; do printf '%s\0' "${apk}" "${line}" "${key}"; done \
     < <(grep -v '^#' "${here}/commands.txt")
-done | xargs -0 -n 3 -P "${JOBS:-4}" bash -c 'compare_one "$@"' _
+done | xargs -0 -n 3 -P "${JOBS:-4}" bash -euo pipefail -c 'compare_one "$@"' _
 cat "${work}"/*/result >"${work}/log"
 
 grep -v '^same' "${work}/log" || true
