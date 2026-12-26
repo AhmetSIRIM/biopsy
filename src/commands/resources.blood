@@ -49,8 +49,15 @@ pub fn resources_value(
     while lines.next_value(name)? { out.write_bytes(lines.line())? }
 }
 
-/// Prints a binary XML file as text. Only the manifest and the files under `res` are binary XML, and
-/// not those in `res/raw`.
+/// Whether apkanalyzer takes the file for binary XML: the manifest and the files under `res`, but not
+/// those in `res/raw`.
+priv fn is_xml_path(path: str) -> bool {
+    let parts = [p.clone() for p in path.replace("\\", "/").split("/") if p != ""]
+    if parts.len() == 1 { return parts[0] == MANIFEST }
+    parts.len() > 1 && parts[0] == "res" && parts[1] != "raw" && parts[parts.len() - 1].ends_with(".xml")
+}
+
+/// Prints a binary XML file as text.
 pub fn resources_xml(
     data: [u8],
     input: biopsy.cli.Input,
@@ -58,9 +65,7 @@ pub fn resources_xml(
 ) needs { std.sys.Stdio } fails { biopsy.Failure, std.sys.IoError } {
     let path = input.required("file")?
     let content = biopsy.archive.read_file(data, path)?
-    let parts = [p.clone() for p in path.split("/") if p != ""]
-    let expected = if parts.len() == 1 { parts[0] == MANIFEST } else { parts.len() > 1 && parts[0] == "res" && parts[1] != "raw" }
     let is_binary = content.len() >= 2 && content[0] == 3 && content[1] == 0
-    if !expected || !path.ends_with(".xml") || !is_binary { fail biopsy.Failure { message: "$path is not a binary XML file" } }
+    if !is_binary || !is_xml_path(path) { fail biopsy.Failure { message: "$path is not a binary XML file" } }
     write_xml(content, mut out)?
 }
