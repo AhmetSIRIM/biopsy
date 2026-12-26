@@ -19,6 +19,7 @@ pub enum NodeKind {
 pub struct Node {
     pub kind: NodeKind
     pub defined: bool = false
+    /// Shrunk away by ProGuard or R8. A package is, unless something in it is still there.
     pub removed: bool = false
     /// Its place among the children of its parent may be wrong.
     unsorted: bool = false
@@ -116,7 +117,8 @@ priv fn PackageTree.hashed_child(
     let id = tree.nodes.len().to_u32()
     tree.index.slots[slot] = id
     tree.index.used += 1
-    tree.nodes.push(Node { kind, text, name_at: name.at.to_u32(), name_len: name.len.to_u32(), parent, place })
+    let removed = kind is .Package
+    tree.nodes.push(Node { kind, removed, text, name_at: name.at.to_u32(), name_len: name.len.to_u32(), parent, place })
     let last = tree.nodes[parent].last_child
     if last == NONE { tree.nodes[parent].first_child = id } else { tree.nodes[last].next = id }
     tree.nodes[parent].last_child = id
@@ -165,6 +167,7 @@ pub fn PackageTree.read(
 priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { biopsy.Failure } {
     let text = tree.listings.len().to_u32()
     tree.listings.push(move listing)
+    tree.nodes[ROOT].removed = true
     for i in 0..tree.listings[text].classes.len() {
         let class = tree.listings[text].classes[i]
         let id = tree.class(text, class.name)?
@@ -254,6 +257,7 @@ pub fn PackageTree.sum(mut tree: PackageTree) {
         if parent.kind is .Package {
             parent.size += node.size
             if node.defined { parent.defined = true }
+            if !node.removed { parent.removed = false }
         }
         tree.nodes[node.parent] = parent
         id -= 1

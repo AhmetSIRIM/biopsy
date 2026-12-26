@@ -309,6 +309,17 @@ test "only definitions are shown on request" {
     }
 }
 
+test "a dex file may be empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let data = SampleDex {}.write()
+        let tree = PackageTree.read(data, find_dex_files(data, "sample.dex")?)?
+        let walk = tree.walk(false)
+        // apkanalyzer calls a tree without content removed.
+        assert walk.next(tree) is .Some(root) && root.removed && root.size == 0
+        assert walk.next(tree) is .None
+    }
+}
+
 test "dex files are found by their content and sorted by name" {
     let data = apk()
     let found = find_dex_files(data, "sample.apk")?
