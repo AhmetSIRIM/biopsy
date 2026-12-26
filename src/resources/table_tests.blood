@@ -193,6 +193,16 @@ test "a damaged configuration is found before the first line" {
     }
 }
 
+test "the last value of a name counts, at the place of the first" {
+    let group = test_numbers([7, 8, 1, 5, 8, 2, 0xffffffff, 8, 3, 5, 8, 4, 7, 8, 5, 5, 8, 6])
+    let budget = TextBudget {}
+    let places = group_places(group, 0, 6, mut budget)?
+    assert [u32_at(group, p + 4)? for p in places] == [5, 6, 3]
+    assert group_places(group, 0, 0, mut budget)?.is_empty()
+    assert (try group_places(group, 0, 7, mut budget)).is_err()
+    assert (try group_places(group, 0, 0xffffffff, mut budget)).is_err()
+}
+
 test "a sparse type keeps one place for each number" {
     provide { std.sys.Host } {
         let offsets: Vec<u8> = []
@@ -265,8 +275,7 @@ test "the lines before a damaged entry are made" {
             let values = table.lines(package, "string", "default")?
             assert values.next_value("one")?
             assert std.bytes.eq(values.line(), "text\n")
-            let next: Option<bool> = try values.next_value("one")
-            assert next.is_none()
+            assert (try values.next_value("one")).is_err()
         }
     }
 }

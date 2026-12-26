@@ -319,7 +319,7 @@ pub fn Lines.next_name(mut lines: Lines) -> bool fails { biopsy.Failure } {
 }
 
 /// Moves to the value of the next resource called `name`. `false` means that there is no more.
-pub fn Lines.next_value(mut lines: Lines, name: str) -> bool needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
+pub fn Lines.next_value(mut lines: Lines, name: str) -> bool fails { biopsy.Failure } {
     let other_key: Option<u32> = .None
     while lines.next_entry()? is .Some(entry) {
         if other_key == .Some(entry.key) { continue }
@@ -334,10 +334,10 @@ pub fn Lines.next_value(mut lines: Lines, name: str) -> bool needs { std.sys.Ran
         match entry.kind {
             .Single(value) => lines.push_table_value(value)?,
             .Group { at, count } => {
-                let values = read_group(lines.data, at, count, mut lines.budget)?
-                for i in 0..values.len() {
+                let places = group_places(lines.data, at, count, mut lines.budget)?
+                for i in 0..places.len() {
                     if i > 0 { lines.line.push_str(", ") }
-                    lines.push_table_value(values[i])?
+                    lines.push_table_value(read_value(lines.data, places[i])?)?
                 }
             }
         }
@@ -354,26 +354,26 @@ priv fn Lines.push_table_value(mut lines: Lines, value: Value) fails { biopsy.Fa
     if lines.line.len() > LONGEST_LINE { fail damaged("a value is too long") }
 }
 
-/// Reads the values of an array, a style or a plural. A name that comes again replaces the first value.
-priv fn read_group(
-    data: [u8],
-    at: u64,
-    count: u32,
-    mut budget: TextBudget,
-) -> Vec<Value> needs { std.sys.Random } fails { biopsy.Failure, std.sys.IoError } {
-    let values: Vec<Value> = []
-    let places: std.SecureMap<u32, u64> = std.SecureMap.new()?
-    for i in 0..count.to_u64() {
-        budget.spend(12)?
-        let name = u32_at(data, at + i * 12)?
-        let value = read_value(data, at + i * 12 + 4)?
-        let known: Option<u64> = try places.get(name)
-        if known is .Some(place) {
-            values[place] = value
-        } else {
-            places.insert(name, values.len())
-            values.push(value)
-        }
+/// Where the values of an array, a style or a plural are, in the order in which they are printed. A
+/// name that comes again replaces the first value and keeps its place.
+priv fn group_places(data: [u8], at: u64, count: u32, mut budget: TextBudget) -> Vec<u64> fails { biopsy.Failure } {
+    budget.spend(count.to_u64() * GROUP_ITEM)?
+    // Two numbers share one, because a damaged group can have millions of values: first the name and
+    // the index, then the first and the last index of a name.
+    let pairs = std.Vec.with_capacity(std.num.min(count.to_u64(), data.len() / GROUP_ITEM))
+    for i in 0..count.to_u64() { pairs.push((u32_at(data, at + i * GROUP_ITEM)?.to_u64() << 32) | i) }
+    pairs.sort()
+    let names: u64 = 0
+    let from: u64 = 0
+    while from < pairs.len() {
+        let last = from
+        while last + 1 < pairs.len() && pairs[last + 1] >> 32 == pairs[from] >> 32 { last += 1 }
+        pairs[names] = (pairs[from] << 32) | (pairs[last] & 0xffffffff)
+        names += 1
+        from = last + 1
     }
-    values
+    pairs.truncate(names)
+    pairs.sort()
+    for i in 0..names { pairs[i] = at + (pairs[i] & 0xffffffff) * GROUP_ITEM + 4 }
+    pairs
 }
