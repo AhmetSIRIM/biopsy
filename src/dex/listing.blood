@@ -25,6 +25,8 @@ struct ListedMember {
 @derive(Copy)
 struct ListedClass {
     name: Span
+    /// Its number in the list of types.
+    type: u32
     defined: bool
     size: u64
     first_member: u64
@@ -34,6 +36,7 @@ struct ListedClass {
 /// What one dex file declares and uses, in the order in which apkanalyzer meets it.
 pub struct Listing {
     text: std.bytes.Bytes
+    type_count: u64
     classes: Vec<ListedClass>
     members: Vec<ListedMember>
 }
@@ -71,6 +74,7 @@ pub fn File.list(file: File, sharers: u64, key: std.crypto.SipKey) -> Listing fa
         effort
         listing: Listing {
             text: std.bytes.Bytes.with_capacity(file.size)
+            type_count: file.types.count
             classes: []
             members: Vec.with_capacity(file.methods.count + file.fields.count)
         }
@@ -286,7 +290,7 @@ priv fn Lister.add_class(
         )?
     }
     let end_member = lister.listing.members.len()
-    lister.listing.classes.push(ListedClass { name, defined: true, size, first_member, end_member })
+    lister.listing.classes.push(ListedClass { name, type: class.class.to_u32(), defined: true, size, first_member, end_member })
 }
 
 /// Adds the next `count` methods and returns their size.
@@ -375,7 +379,7 @@ priv fn Lister.add_references(
         }
         let end_member = lister.listing.members.len()
         let name = lister.type_name(class)?
-        lister.listing.classes.push(ListedClass { name, defined: false, size: 0, first_member, end_member })
+        lister.listing.classes.push(ListedClass { name, type: class.to_u32(), defined: false, size: 0, first_member, end_member })
     }
 }
 

@@ -5,6 +5,11 @@ const DEEPEST_PACKAGE: u64 = 1000
 
 const ROOT: u32 = 0
 
+/// What finding, adding and sorting a node costs, see [Effort].
+const FIND_EFFORT: u64 = 32
+const NODE_EFFORT: u64 = 128
+const SORT_EFFORT: u64 = 16
+
 /// What a node of the tree stands for.
 @derive(Copy, Eq)
 pub enum NodeKind {
@@ -47,6 +52,7 @@ pub struct PackageTree {
     index: NodeIndex
     unsorted: Vec<u32>
     key: std.crypto.SipKey
+    pub effort: Effort
 }
 
 /// Finds nodes by parent, kind and name: a hash table of node numbers, with open addressing.
@@ -55,9 +61,9 @@ struct NodeIndex {
     used: u64 = 0
 }
 
-pub fn PackageTree.new(key: std.crypto.SipKey) -> PackageTree {
+pub fn PackageTree.new(key: std.crypto.SipKey, effort: Effort) -> PackageTree {
     let root = Node { kind: .Package, text: 0, name_at: 0, name_len: 0, parent: NONE, place: 0 }
-    PackageTree { listings: [], nodes: [root], index: NodeIndex { slots: Vec.filled(65536, NONE) }, unsorted: [], key }
+    PackageTree { listings: [], nodes: [root], index: NodeIndex { slots: Vec.filled(65536, NONE) }, unsorted: [], key, effort }
 }
 
 priv fn PackageTree.name(tree: PackageTree, node: Node) -> [u8] {
@@ -88,9 +94,9 @@ priv fn PackageTree.grow_index(mut tree: PackageTree) {
 }
 
 /// Finds or adds a package or class.
-priv fn PackageTree.child(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 {
+priv fn PackageTree.child(mut tree: PackageTree, parent: u32, kind: NodeKind, text: u32, name: Span) -> u32 fails { biopsy.Failure } {
     let hash = tree.key.hash13(tree.listings[text].text.view_range(name.at, name.at + name.len))
-    tree.hashed_child(parent, kind, text, name, hash)
+    tree.hashed_child(parent, kind, text, name, hash)?
 }
 
 /// Finds a child of `parent` or adds it at the end. `hash` is that of its name in `text`.
@@ -101,7 +107,8 @@ priv fn PackageTree.hashed_child(
     text: u32,
     name: Span,
     hash: u64,
-) -> u32 {
+) -> u32 fails { biopsy.Failure } {
+    tree.effort.spend(FIND_EFFORT)?
     let place = place_hash(hash, parent, kind)
     let mask = tree.index.slots.len() - 1
     let slot = place.to_u64() & mask
@@ -114,6 +121,7 @@ priv fn PackageTree.hashed_child(
         }
         slot = (slot + 1) & mask
     }
+    tree.effort.spend(NODE_EFFORT)?
     let id = tree.nodes.len().to_u32()
     tree.index.slots[slot] = id
     tree.index.used += 1
@@ -122,6 +130,7 @@ priv fn PackageTree.hashed_child(
     let last = tree.nodes[parent].last_child
     if last == NONE { tree.nodes[parent].first_child = id } else { tree.nodes[last].next = id }
     tree.nodes[parent].last_child = id
+    tree.mark_unsorted(parent)
     tree.grow_index()
     id
 }
@@ -133,14 +142,15 @@ priv fn PackageTree.class(mut tree: PackageTree, text: u32, name: Span) -> u32 f
     let at = name.at
     let dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
     let depth: u64 = 0
+    tree.effort.spend(name.len)?
     while dot < end {
         if depth == DEEPEST_PACKAGE { fail damaged("too many packages inside each other") }
-        parent = tree.child(parent, .Package, text, Span { at, len: dot - at })
+        parent = tree.child(parent, .Package, text, Span { at, len: dot - at })?
         at = dot + 1
         dot = tree.listings[text].text.view_of().find_byte(at, end, '.')
         depth += 1
     }
-    tree.child(parent, .Class, text, Span { at, len: end - at })
+    tree.child(parent, .Class, text, Span { at, len: end - at })?
 }
 
 /// Reads the dex files found in an APK, several at once, into one tree.
@@ -151,7 +161,7 @@ pub fn PackageTree.read(
     let key = try { std.crypto.SipKey.random()? } catch {
         std.os.Errno { code } => { fail std.sys.io_of(code, "random numbers") }
     }
-    let tree = PackageTree.new(key)
+    let tree = PackageTree.new(key, found.effort)
     let listings = std.tasks.par_map_dynamic(found.files, 1) { dex => try found.list(dex, data, key) }
     for listing in move listings {
         match move listing {
@@ -168,9 +178,12 @@ priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { bi
     let text = tree.listings.len().to_u32()
     tree.listings.push(move listing)
     tree.nodes[ROOT].removed = true
+    // Many classes may have the same type.
+    let known: Vec<u32> = Vec.filled(tree.listings[text].type_count, NONE)
     for i in 0..tree.listings[text].classes.len() {
         let class = tree.listings[text].classes[i]
-        let id = tree.class(text, class.name)?
+        if known[class.type] == NONE { known[class.type] = tree.class(text, class.name)? }
+        let id = known[class.type]
         if class.defined {
             tree.nodes[id].defined = true
             // apkanalyzer counts members it met without a definition into the class itself here, and
@@ -182,7 +195,7 @@ priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { bi
             let member = tree.listings[text].members[m]
             let before = tree.nodes.len()
             let kind: NodeKind = if member.is_method { .Method } else { .Field }
-            let node = tree.hashed_child(id, kind, text, member.name, member.hash)
+            let node = tree.hashed_child(id, kind, text, member.name, member.hash)?
             if member.is_method && tree.nodes.len() > before {
                 tree.nodes[node].methods = 1
                 new_methods += 1
@@ -197,24 +210,29 @@ priv fn PackageTree.add(mut tree: PackageTree, move listing: Listing) fails { bi
     }
     tree.listings[text].classes = []
     tree.listings[text].members = []
-    tree.sort()
+    tree.sort()?
 }
 
 /// Adds to the number of methods of a class and all packages around it.
 priv fn PackageTree.count_methods(mut tree: PackageTree, class: u32, added: u32) {
+    if added == 0 { return }
     let id = class
     while id != NONE {
         tree.nodes[id].methods += added
-        if !tree.nodes[id].unsorted {
-            tree.nodes[id].unsorted = true
-            tree.unsorted.push(id)
-        }
+        tree.mark_unsorted(id)
         id = tree.nodes[id].parent
     }
 }
 
+/// Says that the children of a node changed. [PackageTree.sort] leaves the others alone.
+priv fn PackageTree.mark_unsorted(mut tree: PackageTree, id: u32) {
+    if tree.nodes[id].unsorted { return }
+    tree.nodes[id].unsorted = true
+    tree.unsorted.push(id)
+}
+
 /// Puts the children of changed nodes in order: more methods first, equals as they were.
-priv fn PackageTree.sort(mut tree: PackageTree) {
+priv fn PackageTree.sort(mut tree: PackageTree) fails { biopsy.Failure } {
     let changed = std.mem.take(mut tree.unsorted)
     let keys: Vec<u64> = []
     let children: Vec<u32> = []
@@ -227,6 +245,7 @@ priv fn PackageTree.sort(mut tree: PackageTree) {
             keys.push(((4294967295 - tree.nodes[child].methods.to_u64()) << 32) | children.len())
             children.push(child)
             child = tree.nodes[child].next
+            tree.effort.spend(SORT_EFFORT)?
         }
         keys.sort_u64()
         let next = NONE
