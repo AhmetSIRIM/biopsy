@@ -137,8 +137,18 @@ pub fn Table.package(table: Table, name: Option<str>) -> Package fails { biopsy.
 
 pub fn Table.package_names(table: Table) -> Vec<str> { [p.name.clone() for p in table.packages] }
 
-/// Finds the tables of the type called `name`, one for each configuration.
-priv fn Table.types(table: Table, package: Package, name: str) -> Vec<TypeTable> fails { biopsy.Failure } {
+/// Walks over the tables of one type, one for each configuration.
+@derive(Copy)
+pub struct TypeTables {
+    data: [u8]
+    id: u32
+    at: u64
+    end: u64
+}
+
+/// Finds the tables of the type called `name`. All of them are read once, so that a damaged one is
+/// found before the first line.
+pub fn Table.types(table: Table, package: Package, name: str) -> TypeTables fails { biopsy.Failure } {
     let data = table.data
     let budget = TextBudget {}
     let types = package.types(data)?
@@ -146,17 +156,37 @@ priv fn Table.types(table: Table, package: Package, name: str) -> Vec<TypeTable>
     while id < types.count && string_at(mut budget, data, types, id)? != name { id += 1 }
     if id == types.count { fail biopsy.Failure { message: "there is no resource type $name" } }
     id += 1
-    let found: Vec<TypeTable> = []
     let declared = false
-    let at = package.content.at + package.content.header
+    let start = package.content.at + package.content.header
+    let at = start
     while at < package.content.end() {
         let child = read_chunk(data, at)?
         at = child.end()
         if (child.kind != TYPE && child.kind != TYPE_SPEC) || u8_at(data, child.at + 8)?.to_u32() != id { continue }
-        if child.kind == TYPE_SPEC { declared = true } else { found.push(read_type(data, child)?) }
+        if child.kind == TYPE_SPEC { declared = true } else { read_type(data, child)? }
     }
     if !declared { fail damaged("the type $name is not declared") }
-    found
+    TypeTables { data, id, at: start, end: package.content.end() }
+}
+
+/// Reads the next table of the type `id` between `at` and `end`, and moves `at` behind it.
+priv fn next_type(
+    data: [u8],
+    mut at: u64,
+    end: u64,
+    id: u32,
+) -> Option<TypeTable> from { data } fails { biopsy.Failure } {
+    while at < end {
+        let child = read_chunk(data, at)?
+        at = child.end()
+        if child.kind == TYPE && u8_at(data, child.at + 8)?.to_u32() == id { return .Some(read_type(data, child)?) }
+    }
+    .None
+}
+
+/// The name of the next configuration that the type has values for.
+pub fn TypeTables.next_configuration(mut tables: TypeTables) -> Option<str> fails { biopsy.Failure } {
+    if next_type(tables.data, mut tables.at, tables.end, tables.id)? is .Some(t) { .Some(t.configuration.folder_name()) } else { .None }
 }
 
 priv fn read_type(data: [u8], chunk: Chunk) -> TypeTable fails { biopsy.Failure } {
@@ -170,14 +200,10 @@ priv fn read_type(data: [u8], chunk: Chunk) -> TypeTable fails { biopsy.Failure 
     }
 }
 
-/// The names of the configurations that a type has values for.
-pub fn Table.configurations(table: Table, package: Package, type_name: str) -> Vec<str> fails { biopsy.Failure } {
-    [t.configuration.folder_name() for t in table.types(package, type_name)?]
-}
-
 /// The type called `type_name` in the configuration called `configuration`.
 priv fn Table.type_in(table: Table, package: Package, type_name: str, configuration: str) -> TypeTable fails { biopsy.Failure } {
-    for t in table.types(package, type_name)? {
+    let tables = table.types(package, type_name)?
+    while next_type(table.data, mut tables.at, tables.end, tables.id)? is .Some(t) {
         if t.configuration.folder_name() == configuration { return t }
     }
     fail biopsy.Failure { message: "the type $type_name has no configuration $configuration" }

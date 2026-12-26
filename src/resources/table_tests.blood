@@ -127,6 +127,13 @@ priv fn value(
     std.text.from_utf8_lossy(out)
 }
 
+priv fn configurations(table: Table, package: Package, kind: str) -> Vec<str> fails { biopsy.Failure } {
+    let found: Vec<str> = []
+    let tables = table.types(package, kind)?
+    while tables.next_configuration()? is .Some(name) { found.push(name) }
+    found
+}
+
 /// A package that has only a name.
 priv fn test_empty_package(name: str) -> Vec<u8> {
     let head = test_numbers([1])
@@ -142,8 +149,8 @@ test "a table gives its packages, configurations and names" {
         assert table.package_names() == ["app"]
         assert table.package(.Some("app"))?.name == "app"
         assert (try table.package(.Some("other"))).is_err()
-        assert table.configurations(table.package(.None)?, "string")? == ["default", "land", "port"]
-        assert (try table.configurations(table.package(.None)?, "color")).is_err()
+        assert configurations(table, table.package(.None)?, "string")? == ["default", "land", "port"]
+        assert (try configurations(table, table.package(.None)?, "color")).is_err()
         assert names(data, "default")? == "one\ntwo\nthree\n"
         assert names(data, "land")? == "three\ntwo\none\n"
         assert names(data, "port")? == "two\none\n"
@@ -172,6 +179,17 @@ test "a package without entries needs no key names" {
             let listed: Option<str> = try names(data, "default")
             assert listed == (if count == 0 { .Some("") } else { .None })
         }
+    }
+}
+
+test "a damaged configuration is found before the first line" {
+    provide { std.sys.Host } {
+        let tables = test_type(0, test_configuration(64, []), 0, [], [])
+        let damaged_type = test_type(0, test_configuration(64, []), 0, [], [])
+        damaged_type[20] = 255
+        tables.push_bytes(damaged_type)
+        let table = Table.read(test_table_around(tables, []))?
+        assert (try table.types(table.package(.None)?, "string")).is_err()
     }
 }
 
@@ -204,8 +222,8 @@ test "a package without names does not hide the others" {
     provide { std.sys.Host } {
         let table = Table.read(test_table_of(test_entries(), test_empty_package("bare")))?
         assert table.package_names().len() == 2
-        assert table.configurations(table.package(.Some("app"))?, "string")? == ["default", "land", "port"]
-        assert (try table.configurations(table.package(.Some("bare"))?, "string")).is_err()
+        assert configurations(table, table.package(.Some("app"))?, "string")? == ["default", "land", "port"]
+        assert (try configurations(table, table.package(.Some("bare"))?, "string")).is_err()
     }
 }
 

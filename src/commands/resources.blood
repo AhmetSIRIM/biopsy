@@ -19,7 +19,8 @@ pub fn resources_configs(
     let content = biopsy.archive.read_file(data, TABLE_FILE)?
     let table = biopsy.resources.Table.read(content)?
     let package = table.package(input.optional("package")?)?
-    for name in table.configurations(package, kind)? { write_line(mut out, name)? }
+    let types = table.types(package, kind)?
+    while types.next_configuration()? is .Some(name) { write_line(mut out, name)? }
 }
 
 pub fn resources_names(
