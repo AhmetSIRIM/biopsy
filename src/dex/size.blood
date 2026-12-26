@@ -18,13 +18,22 @@ pub struct Effort {
     left: u64
 }
 
-const FREE_EFFORT: u64 = 1048576
+const FREE_EFFORT: u64 = 16777216
 
-/// What one of `sharers` dex files in the same bytes may use up: a part for its own size, and its
-/// share of `free` and of all bytes, since it may use what lies in the others.
-fn fair_share(file: File, sharers: u64, free: u64) -> u64 { file.size * 8 + (free + file.data.len() * 8) / sharers }
+/// The dex files that are read together with one.
+@derive(Copy)
+struct Company {
+    /// How many there are, with the one itself.
+    files: u64 = 1
+    /// How many dex files share its bytes, also with itself.
+    sharers: u64 = 1
+}
 
-fn Effort.for_file(file: File, sharers: u64) -> Effort { Effort { left: fair_share(file, sharers, FREE_EFFORT) } }
+/// What one dex file may use up: a part for its own size, its share of all bytes, since it may use
+/// what lies in the others, and its share of `free`.
+fn File.fair_share(file: File, company: Company, free: u64) -> u64 {
+    file.size * 8 + file.data.len() * 8 / company.sharers + free / company.files
+}
 
 pub fn Effort.spend(mut effort: Effort, amount: u64) fails { biopsy.Failure } {
     if amount > effort.left { fail biopsy.Failure { message: "the dex files take far too much work for their size" } }

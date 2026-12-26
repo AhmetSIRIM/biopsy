@@ -168,7 +168,13 @@ priv fn payload(data: [u8], entry: Entry) -> [u8] fails { biopsy.Failure } {
 pub fn Entry.cost(entry: Entry, data: [u8]) -> u64 {
     let packed = std.num.min(entry.packed, data.len())
     if entry.method == STORED { return packed }
-    packed * DEFLATED_COST + std.num.min(entry.unpacked, packed * BEST_RATIO)
+    packed * DEFLATED_COST + entry.most_content(data)
+}
+
+/// How many bytes an entry can hold at most, whatever size the archive claims.
+pub fn Entry.most_content(entry: Entry, data: [u8]) -> u64 {
+    let packed = std.num.min(entry.packed, data.len())
+    std.num.min(entry.unpacked, if entry.method == STORED { packed } else { packed * BEST_RATIO })
 }
 
 /// Lends the content of an entry that is stored as it is.

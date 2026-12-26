@@ -59,7 +59,7 @@ pub struct Listing {
 
 /// Names in a real app are about as long as the app itself. A small file that repeats long names
 /// very often would fill the memory.
-const FREE_TEXT: u64 = 16777216
+const FREE_TEXT: u64 = 67108864
 
 const LONGEST_TEXT: u64 = 4294967295
 
@@ -95,10 +95,9 @@ struct Source {
     proguard: view Proguard
 }
 
-/// Lists one of `sharers` dex files in the same bytes, with the names from before ProGuard or R8 if
-/// they are known.
-pub fn File.list(file: File, sharers: u64, proguard: Proguard) -> Listing fails { biopsy.Failure } {
-    let effort = Effort.for_file(file, sharers)
+/// Lists one dex file, with the names from before ProGuard or R8 if they are known.
+fn File.list(file: File, company: Company, proguard: Proguard) -> Listing fails { biopsy.Failure } {
+    let effort = Effort { left: file.fair_share(company, FREE_EFFORT) }
     effort.spend(file.types.count + file.protos.count + file.fields.count + file.methods.count + file.classes.count)?
     let lister = Lister {
         effort
@@ -108,7 +107,7 @@ pub fn File.list(file: File, sharers: u64, proguard: Proguard) -> Listing fails 
             classes: []
             members: Vec.with_capacity(file.methods.count + file.fields.count)
         }
-        longest_text: std.num.min(fair_share(file, sharers, FREE_TEXT), LONGEST_TEXT)
+        longest_text: std.num.min(file.fair_share(company, FREE_TEXT), LONGEST_TEXT)
         types: Vec.with_capacity(file.types.count)
         protos: Vec.with_capacity(file.protos.count)
         mapped: []
