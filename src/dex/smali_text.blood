@@ -184,9 +184,27 @@ priv fn Smali.quote_parts(mut smali: Smali, start: u64, offset: u64) fails { bio
     }
 }
 
-/// Appends a type with its brackets, `(` and `)`, and the result.
+/// Appends the types of a method, first those of its parameters in brackets.
 fn Smali.push_proto(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
     let proto = source.file.proto(index)?
+    smali.push_parameters(source, proto)?
+    smali.push_type(source, proto.return_type)?
+}
+
+/// Appends the same as [Smali.push_proto], but without any check of the types.
+fn Smali.push_raw_proto(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let proto = source.file.proto(index)?
+    smali.out.push_byte('(')
+    let at: u64 = 0
+    while at < proto.parameters.len() {
+        smali.push_raw_type(source, u16_at(proto.parameters, at)?.to_u64())?
+        at += 2
+    }
+    smali.out.push_byte(')')
+    smali.push_raw_type(source, proto.return_type)?
+}
+
+fn Smali.push_parameters(mut smali: Smali, source: Source, proto: Proto) fails { biopsy.Failure } {
     smali.out.push_byte('(')
     let at: u64 = 0
     while at < proto.parameters.len() {
@@ -194,7 +212,6 @@ fn Smali.push_proto(mut smali: Smali, source: Source, index: u64) fails { biopsy
         at += 2
     }
     smali.out.push_byte(')')
-    smali.push_type(source, proto.return_type)?
 }
 
 /// The number of a class in the mapping file, or [NONE].

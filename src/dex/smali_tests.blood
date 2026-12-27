@@ -47,7 +47,6 @@ priv fn instructions(units: [u16]) -> str fails { biopsy.Failure } {
     text[".method public run()V\n    .registers 4\n\n".len()..text.len() - "\n.end method\n".len()].clone()
 }
 
-
 /// Puts `more` at the end of a dex file, on an even address, and returns where it lies.
 priv fn append(mut data: Vec<u8>, more: [u8]) -> u64 {
     while data.len() % 4 != 0 { data.push(0) }
@@ -116,6 +115,17 @@ test "a method is found by its name and types" {
     assert smali(first_dex(), "app.Missing", .None)? == ""
     // A class that is only used has no code here.
     assert smali(first_dex(), "lib.Other", .None)? == ""
+}
+
+test "only some places put a type with a space in backticks" {
+    let method = SampleMethod { class: "LA;", name: "f", result: "LB c;", parameters: ["LB c;"] }
+    let without_code = SampleDex { classes: [SampleClass { name: "LA;", methods: [0] }], methods: [method.clone()] }.write()
+    let head = ".method public f(L`B c`;)LB c;\n.end method\n"
+    assert smali(without_code, "A", .Some("f(LB c;)LB c;"))? == head
+    assert smali(without_code, "A", .Some("f(L`B c`;)L`B c`;"))? == ""
+    method.code = method_code([0], 0)
+    let with_code = SampleDex { classes: [SampleClass { name: "LA;", methods: [0] }], methods: [method] }.write()
+    assert smali(with_code, "A", .Some("f(LB c;)LB c;"))?.starts_with(".method public f(L`B c`;)L`B c`;\n")
 }
 
 test "each layout of an instruction has its registers, numbers and references" {

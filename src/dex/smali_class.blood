@@ -212,7 +212,7 @@ fn Smali.add_one_method(
             smali.push_raw_type(source, class.class)?
             smali.out.push_str("->")
             smali.push_raw_method_name(source, class.class, method)?
-            smali.push_proto(source, method.proto)?
+            smali.push_raw_proto(source, method.proto)?
             let is_wanted = std.slice.eq(smali.out, wanted)
             smali.take_back(0)
             if is_wanted {
@@ -417,12 +417,16 @@ priv fn Smali.push_method_head(
     push_flags(mut smali.out, parts.member.access, METHOD_FLAGS)
     push_restrictions(mut smali.out, parts.restriction)?
     let name_at = smali.out.len()
+    let proto = source.file.proto(method.proto)?
     if parts.member.code_at == ABSENT {
         smali.push_raw_method_name(source, class.class, method)?
+        smali.push_parameters(source, proto)?
+        smali.push_raw_type(source, proto.return_type)?
     } else {
         smali.push_method_name(source, class.class, method)?
+        smali.push_parameters(source, proto)?
+        smali.push_type(source, proto.return_type)?
     }
-    smali.push_proto(source, method.proto)?
     name_at
 }
 
