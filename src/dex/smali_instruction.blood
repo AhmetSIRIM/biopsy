@@ -1,0 +1,367 @@
+namespace biopsy.dex
+
+/// The lists that instructions point into.
+@derive(Copy, Eq)
+enum Referenced {
+    Nothing
+    String
+    Type
+    Field
+    Method
+    Proto
+    CallSite
+    MethodHandle
+}
+
+fn referenced_by(opcode: u8) -> Referenced {
+    match opcode {
+        0x1a | 0x1b => .String,
+        0x1c | 0x1f | 0x20 | 0x22 | 0x23 | 0x24 | 0x25 => .Type,
+        0xfa | 0xfb => .Method,
+        0xfc | 0xfd => .CallSite,
+        0xfe => .MethodHandle,
+        0xff => .Proto,
+        _ => {
+            if opcode >= 0x52 && opcode <= 0x6d {
+                .Field
+            } else if opcode >= 0x6e && opcode <= 0x78 && opcode != 0x73 {
+                .Method
+            } else {
+                .Nothing
+            }
+        }
+    }
+}
+
+/// Writes an instruction. One that no app may have is commented out and replaced by `nop`.
+fn Smali.add_instruction(
+    mut smali: Smali,
+    source: Source,
+    body: Body,
+    address: u32,
+    instruction: Instruction,
+    switch: SwitchTarget,
+) fails { biopsy.Failure } {
+    let code = body.code
+    let at = address.to_u64()
+    if instruction.is_unknown {
+        smali.start()
+        smali.out.push_str("#unknown opcode: 0x")
+        let unit = code.unit(at)
+        smali.out.push_hex((if instruction.opcode == 0 { unit } else { unit & 255 }).to_u64(), 1, .Lower)
+        smali.end()?
+        smali.line("nop")?
+        return
+    }
+    let is_commented = false
+    let referenced = referenced_by(instruction.opcode)
+    let index: u64 = 0
+    let has_reference = false
+    if referenced != .Nothing {
+        index = (if instruction.form == .F31c { code.wide(at + 1) } else { code.unit(at + 1) }).to_u64()
+        has_reference = source.has_entry(referenced, index)?
+        if !has_reference {
+            smali.line("#Invalid reference")?
+            is_commented = true
+        }
+    }
+    let target: u32 = 0
+    if instruction.form == .F31t {
+        target = switch.address
+        let is_valid = switch.is_valid
+        if instruction.opcode == FILL_ARRAY_DATA {
+            target = target_of(address, code.wide(at + 1))
+            is_valid = body.find_payload(target, .Array, smali.opcodes)?.is_some()
+        }
+        if !is_valid {
+            smali.line("#invalid payload reference")?
+            is_commented = true
+        }
+    }
+    if is_odex(instruction.opcode) {
+        smali.line("#disallowed odex opcode")?
+        is_commented = true
+    }
+    smali.start()
+    if is_commented { smali.out.push_byte('#') }
+    smali.out.push_str(NAMES[instruction.opcode])
+    smali.push_operands(source, body, address, instruction, target)?
+    if referenced != .Nothing {
+        smali.out.push_str(", ")
+        if has_reference { smali.push_reference(source, referenced, index)? } else { smali.push_missing(referenced, index) }
+    }
+    if instruction.form == .F45cc || instruction.form == .F4rcc {
+        smali.out.push_str(", ")
+        smali.push_proto(source, code.unit(at + 3).to_u64())?
+    }
+    smali.end()?
+    if is_commented { smali.line("nop")? }
+}
+
+/// Says if a list has an entry with this number. The reference does not go on without one if it
+/// has a mapping file.
+priv fn Source.has_entry(source: Source, referenced: Referenced, index: u64) -> bool fails { biopsy.Failure } {
+    let file = source.file
+    let count = match referenced {
+        .String => file.strings.count,
+        .Type => file.types.count,
+        .Field => file.fields.count,
+        .Method => file.methods.count,
+        .Proto => file.protos.count,
+        // These are checked when they are written.
+        _ => std.u64.MAX,
+    }
+    if index >= count && referenced != .String && source.proguard.has_mapping() {
+        fail damaged("it points to an item that does not exist")
+    }
+    index < count
+}
+
+priv fn Smali.push_missing(mut smali: Smali, referenced: Referenced, index: u64) {
+    smali.out.push_str(match referenced { .String => "string@", .Type => "type@", .Field => "field@", .Method => "method@", _ => "proto@" })
+    smali.out.push_u64(index)
+}
+
+priv fn Smali.push_reference(
+    mut smali: Smali,
+    source: Source,
+    referenced: Referenced,
+    index: u64,
+) fails { biopsy.Failure } {
+    match referenced {
+        .Nothing => (),
+        .String => smali.push_string(source, index)?,
+        .Type => smali.push_type(source, index)?,
+        .Field => smali.push_field(source, index)?,
+        .Method => smali.push_method(source, index)?,
+        .Proto => smali.push_proto(source, index)?,
+        .CallSite => smali.push_call_site(source, index)?,
+        .MethodHandle => smali.push_method_handle(source, index)?,
+    }
+}
+
+/// Appends registers, numbers and targets, but no references.
+priv fn Smali.push_operands(
+    mut smali: Smali,
+    source: Source,
+    body: Body,
+    address: u32,
+    instruction: Instruction,
+    data_address: u32,
+) fails { biopsy.Failure } {
+    let code = body.code
+    let at = address.to_u64()
+    let first = code.unit(at)
+    // The upper byte of the first unit, and its two halves.
+    let high = (first >> 8).to_i64()
+    let low_nibble = high & 15
+    let high_nibble = high >> 4
+    match instruction.form {
+        .F10x => (),
+        .F12x | .F22t | .F22s | .F22c | .F22cs => {
+            smali.push_first(body, low_nibble)
+            smali.push_next(body, high_nibble)
+            match instruction.form {
+                .F22t => {
+                    smali.out.push_str(", ")
+                    smali.push_label(":cond_", target_of(address, code.offset(at, instruction)))
+                }
+                .F22s => smali.push_literal(sign_extended(code.unit(at + 1), 16).to_i64()),
+                .F22cs => {
+                    smali.out.push_str(", field@0x")
+                    smali.out.push_hex(code.unit(at + 1).to_u64(), 1, .Lower)
+                }
+                _ => (),
+            }
+        }
+        .F11n => {
+            smali.push_first(body, low_nibble)
+            smali.push_literal(sign_extended(first >> 12, 4).to_i64())
+        }
+        .F11x | .F21c | .F31c => smali.push_first(body, high),
+        .F10t | .F20t | .F30t => {
+            smali.out.push_byte(' ')
+            smali.push_label(":goto_", target_of(address, code.offset(at, instruction)))
+        }
+        .F22x => {
+            smali.push_first(body, high)
+            smali.push_next(body, code.unit(at + 1).to_i64())
+        }
+        .F32x => {
+            smali.push_first(body, code.unit(at + 1).to_i64())
+            smali.push_next(body, code.unit(at + 2).to_i64())
+        }
+        .F21t => {
+            smali.push_first(body, high)
+            smali.out.push_str(", ")
+            smali.push_label(":cond_", target_of(address, code.offset(at, instruction)))
+        }
+        .F31t => {
+            smali.push_first(body, high)
+            smali.out.push_str(", ")
+            let label = match instruction.opcode { FILL_ARRAY_DATA => LABEL_ARRAY, PACKED_SWITCH => LABEL_PACKED_SWITCH, _ => LABEL_SPARSE_SWITCH }
+            smali.push_label(LABELS[label], data_address)
+        }
+        .F21s | .F21h | .F31i | .F51l => {
+            smali.push_first(body, high)
+            smali.push_constant(code, at, instruction)?
+        }
+        .F23x | .F22b => {
+            let second = code.unit(at + 1)
+            smali.push_first(body, high)
+            smali.push_next(body, (second & 255).to_i64())
+            if instruction.form == .F23x {
+                smali.push_next(body, (second >> 8).to_i64())
+            } else {
+                smali.push_literal(sign_extended(second >> 8, 8).to_i64())
+            }
+        }
+        .F35c | .F35ms | .F45cc => {
+            let others = code.unit(at + 2).to_i64()
+            smali.out.push_str(" {")
+            // More than five do not fit, and then none is written.
+            for i in 0..(if high_nibble > 5 { 0 } else { high_nibble }) {
+                if i > 0 { smali.out.push_str(", ") }
+                smali.push_register(body, if i == 4 { low_nibble } else { (others >> (i * 4)) & 15 })
+            }
+            smali.out.push_byte('}')
+            if instruction.form == .F35ms { smali.push_table_index(code.unit(at + 1)) }
+        }
+        .F3rc | .F3rms | .F4rcc => {
+            smali.push_register_range(body, code.unit(at + 2).to_i64(), high)
+            if instruction.form == .F3rms { smali.push_table_index(code.unit(at + 1)) }
+        }
+    }
+}
+
+@inline
+priv fn Smali.push_first(mut smali: Smali, body: Body, register: i64) {
+    smali.out.push_byte(' ')
+    smali.push_register(body, register)
+}
+
+@inline
+priv fn Smali.push_next(mut smali: Smali, body: Body, register: i64) {
+    smali.out.push_str(", ")
+    smali.push_register(body, register)
+}
+
+/// Appends a number, with an `L` if it does not fit into 32 bits.
+priv fn Smali.push_literal(mut smali: Smali, number: i64) {
+    smali.out.push_str(", ")
+    push_literal_to(mut smali.out, number)
+}
+
+fn push_literal_to(mut out: std.bytes.Bytes, number: i64) {
+    push_signed_hex(mut out, number)
+    if number != number.to_i32().to_i64() { out.push_byte('L') }
+}
+
+/// Appends the number of a `const` and what it means as a number with a point.
+priv fn Smali.push_constant(
+    mut smali: Smali,
+    code: Code,
+    at: u64,
+    instruction: Instruction,
+) fails { biopsy.Failure } {
+    let is_wide = instruction.opcode >= 0x16
+    let number: i64 = match instruction.form {
+        .F21s => sign_extended(code.unit(at + 1), 16).to_i64(),
+        .F31i => code.wide(at + 1).to_i32().to_i64(),
+        .F51l => (code.wide(at + 1).to_u64() | (code.wide(at + 3).to_u64() << 32)).to_i64(),
+        _ => (code.unit(at + 1).to_u64() << (if is_wide { 48u64 } else { 16u64 })).to_i64(),
+    }
+    // Only a wide one fills the upper half.
+    if !is_wide { number = number.to_u32().to_i32().to_i64() }
+    smali.push_literal(number)
+    let work: u64 = 0
+    if is_wide {
+        biopsy.java.push_likely_double(mut smali.out, "    # ", number.to_u64(), mut work)
+    } else {
+        biopsy.java.push_likely_float(mut smali.out, "    # ", number.to_u32(), mut work)
+    }
+    smali.effort.spend(work)?
+}
+
+priv fn Smali.push_table_index(mut smali: Smali, index: u32) {
+    smali.out.push_str(", vtable@")
+    smali.out.push_u64(index.to_u64())
+}
+
+/// Appends a row of registers. Both ends have the kind of the first one.
+priv fn Smali.push_register_range(mut smali: Smali, body: Body, first: i64, count: i64) {
+    smali.out.push_str(" {")
+    if count > 0 {
+        let is_parameter = first >= body.first_parameter
+        let number = if is_parameter { first - body.first_parameter } else { first }
+        let letter: u8 = if is_parameter { 'p' } else { 'v' }
+        smali.out.push_byte(letter)
+        smali.out.push_i64(number)
+        smali.out.push_str(" .. ")
+        smali.out.push_byte(letter)
+        smali.out.push_i64(number + count - 1)
+    }
+    smali.out.push_byte('}')
+}
+
+/// Writes the cases of a switch. Without a switch that uses them they are commented out.
+fn Smali.add_cases(mut smali: Smali, code: Code, at: u64, is_packed: bool, switch: u32) fails { biopsy.Failure } {
+    let margin = smali.margin.len()
+    if switch == NONE { smali.margin.push_str("# ") }
+    let count = code.unit(at + 1).to_u64()
+    smali.start()
+    smali.out.push_str(if is_packed { ".packed-switch " } else { ".sparse-switch" })
+    if is_packed { push_signed_hex(mut smali.out, if count == 0 { 0 } else { code.wide(at + 2).to_i32().to_i64() }) }
+    smali.end()?
+    smali.indent()
+    for i in 0..count {
+        smali.start()
+        if !is_packed {
+            push_signed_hex(mut smali.out, code.wide(at + 2 + i * 2).to_i32().to_i64())
+            smali.out.push_str(" -> ")
+        }
+        let offset = code.case_offset(at, i, is_packed)
+        if switch == NONE {
+            if offset.to_i32() >= 0 { smali.out.push_byte('+') }
+            smali.out.push_i64(offset.to_i32().to_i64())
+        } else {
+            smali.push_label(if is_packed { ":pswitch_" } else { ":sswitch_" }, target_of(switch, offset))
+        }
+        smali.end()?
+    }
+    smali.outdent()
+    smali.line(if is_packed { ".end packed-switch" } else { ".end sparse-switch" })?
+    smali.margin.truncate(margin)
+}
+
+/// Writes the content of an array.
+fn Smali.add_array_data(mut smali: Smali, code: Code, at: u64) fails { biopsy.Failure } {
+    let width = code.unit(at + 1).to_u64()
+    // Nothing is left of an array whose elements have no size.
+    let count: u64 = if width == 0 { 0 } else { code.wide(at + 2).to_u64() }
+    if count > 0 && width != 1 && width != 2 && width != 4 && width != 8 { fail damaged("the elements of an array have an odd size") }
+    smali.start()
+    smali.out.push_str(".array-data ")
+    smali.out.push_u64(std.num.max(width, 1))
+    smali.end()?
+    smali.indent()
+    for i in 0..count {
+        let start = (at + 4) * 2 + i * width
+        let bits: u64 = 0
+        let work: u64 = 0
+        for k in 0..width { bits |= code.data[start + k].to_u64() << (k * 8) }
+        let unused = 64 - width * 8
+        smali.start()
+        push_literal_to(mut smali.out, (bits << unused).to_i64() >> unused.to_i64())
+        match width {
+            1 => smali.out.push_byte('t'),
+            2 => smali.out.push_byte('s'),
+            4 => biopsy.java.push_likely_float(mut smali.out, "    # ", bits.to_u32(), mut work),
+            _ => biopsy.java.push_likely_double(mut smali.out, "    # ", bits, mut work),
+        }
+        smali.effort.spend(work)?
+        smali.end()?
+    }
+    smali.outdent()
+    smali.line(".end array-data")?
+}

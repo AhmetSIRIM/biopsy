@@ -1,0 +1,183 @@
+namespace biopsy.dex
+
+const LARGEST_OFFSET: u64 = 0x7FFFFFFF
+
+/// What a method knows about its source: the names of its parameters, then its lines and variables.
+@derive(Copy)
+struct DebugInfo {
+    cursor: Cursor
+    line: u32
+    names_left: u64
+    is_present: bool
+}
+
+/// What the file says about a variable. Its parts are numbers of strings and types, or none.
+@derive(Copy)
+struct Variable {
+    name: Option<u32> = .None
+    type: Option<u32> = .None
+    /// The generic type.
+    signature: Option<u32> = .None
+    /// Where the parts of the generic type of a parameter lie, see [File.signature_parts].
+    signature_parts: u32 = 0
+    is_this: bool = false
+    has_ended: bool = false
+}
+
+/// The parameters of a method, for the variables that they are.
+@derive(Copy)
+struct Parameters {
+    class: u64
+    proto: Proto
+    is_static: bool
+    /// Where the list of their annotations lies.
+    sets: u64
+}
+
+/// Something in the text of a method that stands before an instruction.
+@derive(Copy)
+enum DebugEvent {
+    /// The end of the prologue or the start of the epilogue, which look the same.
+    Edge
+    Source(Option<u32>)
+    Line(u32)
+    Start(u32, Variable)
+    End(u32, Variable)
+    Restart(u32, Variable)
+}
+
+/// The start of the debug information of a method, empty if it has none.
+fn File.debug_info(file: File, code: Code) -> DebugInfo fails { biopsy.Failure } {
+    if code.debug_at == ABSENT || code.debug_at > LARGEST_OFFSET || code.debug_at >= file.data.len() {
+        return file.no_debug_info()?
+    }
+    let c = file.cursor(code.debug_at)?
+    let line = c.uleb()?
+    let names_left = c.uleb()?.to_u64()
+    DebugInfo { cursor: c, line, names_left, is_present: true }
+}
+
+fn File.no_debug_info(file: File) -> DebugInfo fails { biopsy.Failure } {
+    DebugInfo { cursor: file.cursor(0)?, line: 0, names_left: 0, is_present: false }
+}
+
+/// Reads the name of the next parameter.
+fn DebugInfo.next_name(mut info: DebugInfo) -> Option<u32> fails { biopsy.Failure } {
+    if info.names_left == 0 { return .None }
+    info.names_left -= 1
+    info.cursor.optional()?
+}
+
+/// Reads the number of an entry in a list, or none. It is stored with one added.
+priv fn Cursor.optional(mut c: Cursor) -> Option<u32> fails { biopsy.Failure } {
+    let number = c.uleb()?
+    if number == 0 { .None } else { .Some(number - 1) }
+}
+
+/// How many registers a value takes.
+fn File.registers_of(file: File, type: u64, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    let descriptor = file.type_descriptor(type, mut effort)?
+    if descriptor.len() == 1 && (descriptor[0] == 'J' || descriptor[0] == 'D') { 2 } else { 1 }
+}
+
+/// Reads the debug information of a method behind the names of its parameters.
+struct DebugReader {
+    info: DebugInfo
+    address: u32
+    /// The last instruction. What lies behind it does not count.
+    last: u32
+    /// The variable that each register holds at this place.
+    variables: Vec<Variable>
+}
+
+fn File.debug_reader(
+    file: File,
+    start: DebugInfo,
+    code: Code,
+    parameters: Parameters,
+    last: u32,
+    mut effort: Effort,
+) -> DebugReader fails { biopsy.Failure } {
+    effort.spend(code.registers)?
+    let info = start
+    let variables: Vec<Variable> = Vec.filled(code.registers, Variable {})
+    let known: Vec<Variable> = []
+    if !parameters.is_static {
+        known.push(Variable { is_this: true, type: .Some(parameters.class.to_u32()) })
+    }
+    // Without parameters the names are taken for the first lines and variables.
+    for i in 0..parameters.proto.parameters.len() / 2 {
+        effort.spend(1)?
+        let type = u16_at(parameters.proto.parameters, i * 2)?
+        let set = file.parameter_annotations(parameters.sets, i)?
+        let signature_parts = file.signature_parts(set, mut effort)?.to_u32()
+        known.push(Variable { name: info.next_name()?, type: .Some(type.to_u32()), signature_parts })
+    }
+    if known.len() > code.registers { fail damaged("a method has more parameters than registers") }
+    // Parameters lie in the last registers.
+    let register = code.registers
+    let i = known.len()
+    while i > 0 {
+        i -= 1
+        let wide = if known[i].type is .Some(type) { file.registers_of(type.to_u64(), mut effort)? } else { 1 }
+        if register < i + wide {
+            // There is no room for all. Then the first ones lie one after the other.
+            for j in 0..i + 1 { variables[j] = known[j] }
+            break
+        }
+        register -= wide
+        variables[register] = known[i]
+    }
+    DebugReader { info, address: 0, last, variables }
+}
+
+/// Reads on to the next event and leaves its address in the reader.
+@overflow(wrap)
+fn DebugReader.next(mut reader: DebugReader, mut effort: Effort) -> Option<DebugEvent> fails { biopsy.Failure } {
+    while reader.address.to_i32() <= reader.last.to_i32() {
+        effort.spend(1)?
+        let code = reader.info.cursor.byte()?
+        match code {
+            0 => { return .None }
+            1 => { reader.address += reader.info.cursor.uleb()? }
+            2 => { reader.info.line += reader.info.cursor.sleb()?.to_u32() }
+            3 | 4 => {
+                let register = reader.info.cursor.uleb()?
+                let variable = Variable { name: reader.info.cursor.optional()?, type: reader.info.cursor.optional()? }
+                if code == 4 { variable.signature = reader.info.cursor.optional()? }
+                reader.put(register, variable)
+                return .Some(.Start(register, variable))
+            }
+            5 => {
+                let register = reader.info.cursor.uleb()?
+                let variable = reader.variable(register)
+                if variable.has_ended { return .Some(.End(register, Variable {})) }
+                reader.put(register, Variable { has_ended: true, ..variable })
+                return .Some(.End(register, variable))
+            }
+            6 => {
+                let register = reader.info.cursor.uleb()?
+                let variable = Variable { has_ended: false, ..reader.variable(register) }
+                reader.put(register, variable)
+                return .Some(.Restart(register, variable))
+            }
+            7 | 8 => { return .Some(.Edge) }
+            9 => { return .Some(.Source(reader.info.cursor.optional()?)) }
+            _ => {
+                reader.address += ((code - 10) / 15).to_u32()
+                reader.info.line += ((code - 10) % 15).to_u32() - 4
+                if reader.address.to_i32() > reader.last.to_i32() { return .None }
+                return .Some(.Line(reader.info.line))
+            }
+        }
+    }
+    .None
+}
+
+priv fn DebugReader.variable(reader: DebugReader, register: u32) -> Variable {
+    if register.to_u64() < reader.variables.len() { reader.variables[register] } else { Variable {} }
+}
+
+priv fn DebugReader.put(mut reader: DebugReader, register: u32, variable: Variable) {
+    if register.to_u64() < reader.variables.len() { reader.variables[register] = variable }
+}

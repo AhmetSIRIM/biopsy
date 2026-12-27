@@ -54,6 +54,29 @@ pub fn commands() -> Vec<Command> {
         }
         Command {
             subject: "dex"
+            verb: "code"
+            help: "Prints the code of a class or method in smali."
+            switches: [
+                Switch { name: "class", takes_value: true, help: "Full name of the class." }
+                Switch {
+                    name: "method"
+                    takes_value: true
+                    help: "Method with its types, such as \"run(ILjava/lang/String;)V\"."
+                }
+                Switch {
+                    name: "proguard-folder"
+                    takes_value: true
+                    help: "Folder with the files that ProGuard or R8 wrote."
+                }
+                Switch {
+                    name: "proguard-mappings"
+                    takes_value: true
+                    help: "Mapping file, to show the original names."
+                }
+            ]
+        }
+        Command {
+            subject: "dex"
             verb: "packages"
             help: "Prints the tree of packages, classes, methods and fields."
             switches: [

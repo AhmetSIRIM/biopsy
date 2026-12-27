@@ -1,0 +1,204 @@
+namespace biopsy.dex
+
+const VALUE_BYTE: u8 = 0
+const VALUE_SHORT: u8 = 2
+const VALUE_CHAR: u8 = 3
+const VALUE_INT: u8 = 4
+const VALUE_LONG: u8 = 6
+const VALUE_FLOAT: u8 = 16
+const VALUE_DOUBLE: u8 = 17
+const VALUE_METHOD_TYPE: u8 = 21
+const VALUE_METHOD_HANDLE: u8 = 22
+const VALUE_STRING: u8 = 23
+const VALUE_TYPE: u8 = 24
+const VALUE_FIELD: u8 = 25
+const VALUE_METHOD: u8 = 26
+const VALUE_ENUM: u8 = 27
+
+/// The kinds of method handles, by their number. Those up to the last one for fields come first.
+const HANDLE_KINDS: [str; 9] = [
+    "static-put", "static-get", "instance-put", "instance-get", "invoke-static", "invoke-instance",
+    "invoke-constructor", "invoke-direct", "invoke-interface",
+]
+const LAST_FIELD_HANDLE: u64 = 3
+const HANDLE_INVOKE_STATIC: u64 = 4
+
+/// The start of a constant: what it is, and a small number that mostly says how many bytes follow.
+@derive(Copy)
+struct ValueHead {
+    kind: u8
+    size: u8
+}
+
+fn Cursor.value_head(mut c: Cursor) -> ValueHead fails { biopsy.Failure } {
+    let byte = c.byte()?
+    let head = ValueHead { kind: byte & 31, size: byte >> 5 }
+    let most: u8 = match head.kind {
+        VALUE_BYTE | VALUE_ARRAY | VALUE_ANNOTATION | VALUE_NULL => 0,
+        VALUE_SHORT | VALUE_CHAR | VALUE_BOOLEAN => 1,
+        VALUE_LONG | VALUE_DOUBLE => 7,
+        _ => 3,
+    }
+    if head.size > most { fail damaged("a constant is too long") }
+    head
+}
+
+/// Reads the bytes of a number, the lowest first.
+fn Cursor.number(mut c: Cursor, head: ValueHead) -> u64 fails { biopsy.Failure } {
+    let number: u64 = 0
+    for i in 0..head.size.to_u64() + 1 { number |= c.byte()?.to_u64() << (i * 8) }
+    number
+}
+
+/// The number with its highest stored bit as the sign.
+priv fn ValueHead.signed(head: ValueHead, number: u64) -> i64 {
+    let unused: u64 = 56 - head.size.to_u64() * 8
+    (number << unused).to_i64() >> unused.to_i64()
+}
+
+/// Says if the constant at `c` is the one that a field has without any: zero, `false` or `null`.
+fn is_default_value(at: Cursor) -> bool fails { biopsy.Failure } {
+    let c = at
+    let head = c.value_head()?
+    match head.kind {
+        VALUE_NULL => true,
+        VALUE_BOOLEAN => head.size == 0,
+        VALUE_BYTE | VALUE_SHORT | VALUE_CHAR | VALUE_INT | VALUE_LONG => c.number(head)? == 0,
+        VALUE_FLOAT => float_bits(head, c.number(head)?) << 1 == 0,
+        VALUE_DOUBLE => double_bits(head, c.number(head)?) << 1 == 0,
+        _ => false,
+    }
+}
+
+/// Of a `float` and a `double` the file leaves out the last bytes if they are zero.
+priv fn float_bits(head: ValueHead, number: u64) -> u32 { (number << (24 - head.size.to_u64() * 8)).to_u32() }
+
+priv fn double_bits(head: ValueHead, number: u64) -> u64 { number << (56 - head.size.to_u64() * 8) }
+
+/// Appends a constant. An array or annotation takes several lines.
+fn Smali.push_value(mut smali: Smali, source: Source, mut c: Cursor, depth: u64) fails { biopsy.Failure } {
+    smali.effort.spend(1)?
+    if depth == DEEPEST_VALUE { fail biopsy.Failure { message: "a constant holds too many values inside each other" } }
+    let head = c.value_head()?
+    match head.kind {
+        VALUE_BYTE | VALUE_SHORT | VALUE_INT | VALUE_LONG => {
+            push_signed_hex(mut smali.out, head.signed(c.number(head)?))
+            match head.kind {
+                VALUE_BYTE => smali.out.push_byte('t'),
+                VALUE_SHORT => smali.out.push_byte('s'),
+                VALUE_LONG => smali.out.push_byte('L'),
+                _ => (),
+            }
+        }
+        VALUE_CHAR => {
+            smali.out.push_byte('\'')
+            push_char(mut smali.out, c.number(head)?.to_u32())
+            smali.out.push_byte('\'')
+        }
+        VALUE_FLOAT => {
+            biopsy.java.push_float(mut smali.out, std.f32.from_bits(float_bits(head, c.number(head)?)))
+            smali.out.push_byte('f')
+        }
+        VALUE_DOUBLE => {
+            biopsy.java.push_double(mut smali.out, std.f64.from_bits(double_bits(head, c.number(head)?)))
+        }
+        VALUE_METHOD_TYPE => smali.push_proto(source, c.number(head)?)?,
+        VALUE_METHOD_HANDLE => smali.push_method_handle(source, c.number(head)?)?,
+        VALUE_STRING => smali.push_string(source, c.number(head)?)?,
+        VALUE_TYPE => smali.push_type(source, c.number(head)?)?,
+        VALUE_FIELD => smali.push_field(source, c.number(head)?)?,
+        VALUE_METHOD => smali.push_method(source, c.number(head)?)?,
+        VALUE_ENUM => {
+            smali.out.push_str(".enum ")
+            smali.push_field(source, c.number(head)?)?
+        }
+        VALUE_ARRAY => smali.push_array(source, mut c, depth)?,
+        VALUE_ANNOTATION => {
+            smali.out.push_str(".subannotation ")
+            smali.push_type(source, c.uleb()?.to_u64())?
+            smali.end()?
+            smali.add_elements(source, mut c, depth)?
+            smali.start()
+            smali.out.push_str(".end subannotation")
+        }
+        VALUE_NULL => smali.out.push_str("null"),
+        VALUE_BOOLEAN => smali.out.push_str(if head.size == 1 { "true" } else { "false" }),
+        _ => { fail damaged("a constant has an unknown type") }
+    }
+}
+
+priv fn Smali.push_array(mut smali: Smali, source: Source, mut c: Cursor, depth: u64) fails { biopsy.Failure } {
+    let count = c.uleb()?.to_u64()
+    if count == 0 {
+        smali.out.push_str("{}")
+        return
+    }
+    smali.out.push_byte('{')
+    smali.end()?
+    smali.indent()
+    for i in 0..count {
+        smali.start()
+        smali.push_value(source, mut c, depth + 1)?
+        if i + 1 < count { smali.out.push_byte(',') }
+        smali.end()?
+    }
+    smali.outdent()
+    smali.start()
+    smali.out.push_byte('}')
+}
+
+/// Adds the named values of an annotation, one line each.
+fn Smali.add_elements(mut smali: Smali, source: Source, mut c: Cursor, depth: u64) fails { biopsy.Failure } {
+    let count = c.uleb()?.to_u64()
+    smali.indent()
+    for _ in 0..count {
+        smali.start()
+        smali.push_name(source.file.string(c.uleb()?.to_u64(), mut smali.effort)?)?
+        smali.out.push_str(" = ")
+        smali.push_value(source, mut c, depth + 1)?
+        smali.end()?
+    }
+    smali.outdent()
+}
+
+/// Appends a reference to a method or field that the code can hold like a value.
+fn Smali.push_method_handle(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let at = smali.method_handles.item(index)?
+    let kind = u16_at(source.file.data, at)?.to_u64()
+    let member = u16_at(source.file.data, at + 4)?.to_u64()
+    if kind >= HANDLE_KINDS.len() { fail damaged("a method handle has an unknown type") }
+    smali.out.push_str(HANDLE_KINDS[kind])
+    smali.out.push_byte('@')
+    if kind <= LAST_FIELD_HANDLE { smali.push_field(source, member)? } else { smali.push_method(source, member)? }
+}
+
+/// Appends what `invoke-custom` calls: a method that returns the method to call, and what it gets.
+fn Smali.push_call_site(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let c = source.file.cursor(u32_at(source.file.data, smali.call_sites.item(index)?)?.to_u64())?
+    let count = c.uleb()?.to_u64()
+    if count < 3 { fail damaged("a call site has too few values") }
+    let handle = c.typed_index(VALUE_METHOD_HANDLE)?
+    smali.out.push_str("call_site_")
+    smali.out.push_u64(index)
+    smali.out.push_byte('(')
+    smali.push_string(source, c.typed_index(VALUE_STRING)?)?
+    smali.out.push_str(", ")
+    smali.push_proto(source, c.typed_index(VALUE_METHOD_TYPE)?)?
+    for _ in 3..count {
+        smali.out.push_str(", ")
+        smali.push_value(source, mut c, 0)?
+    }
+    smali.out.push_str(")@")
+    let at = smali.method_handles.item(handle)?
+    if u16_at(source.file.data, at)?.to_u64() != HANDLE_INVOKE_STATIC {
+        fail damaged("the method of a call site is not static")
+    }
+    smali.push_method(source, u16_at(source.file.data, at + 4)?.to_u64())?
+}
+
+/// Reads a constant of a certain type that is a number of an entry in one of the lists.
+priv fn Cursor.typed_index(mut c: Cursor, kind: u8) -> u64 fails { biopsy.Failure } {
+    let head = c.value_head()?
+    if head.kind != kind { fail damaged("a value of a call site has the wrong type") }
+    c.number(head)?
+}

@@ -1,0 +1,361 @@
+namespace biopsy.dex
+
+/// Text in smali, the language of the tool that apkanalyzer uses for it, line by line.
+struct Smali {
+    out: std.bytes.Bytes
+    /// What stands at the start of each line that is not empty: spaces and the mark of a comment.
+    margin: std.bytes.Bytes
+    /// How much of `out` is paid with `effort`.
+    paid: u64
+    effort: Effort
+    /// How long `out` may get.
+    longest: u64
+    /// A name that is not in its final form.
+    name: std.bytes.Bytes
+    opcodes: Opcodes
+    call_sites: Table
+    method_handles: Table
+}
+
+const INDENT: u64 = 4
+
+/// The numbers of the parts of a dex file that only its list of all parts knows.
+const CALL_SITE_PART: u16 = 7
+const METHOD_HANDLE_PART: u16 = 8
+
+const PRIMITIVES: [(str, u8); 9] = [
+    ("boolean", 'Z'), ("byte", 'B'), ("char", 'C'), ("short", 'S'), ("int", 'I'), ("long", 'J'), ("float", 'F'),
+    ("double", 'D'), ("void", 'V'),
+]
+
+@inline
+fn Smali.start(mut smali: Smali) { smali.out.push_bytes(smali.margin) }
+
+/// Ends a line.
+fn Smali.end(mut smali: Smali) fails { biopsy.Failure } {
+    smali.out.push_byte('\n')
+    smali.effort.spend(smali.out.len() - smali.paid)?
+    smali.paid = smali.out.len()
+    if smali.paid > smali.longest {
+        fail biopsy.Failure { message: "the code is far too long for the size of its dex file" }
+    }
+}
+
+fn Smali.line(mut smali: Smali, text: str) fails { biopsy.Failure } {
+    smali.start()
+    smali.out.push_str(text)
+    smali.end()?
+}
+
+@inline
+fn Smali.indent(mut smali: Smali) { smali.margin.push_str("    ") }
+
+@inline
+fn Smali.outdent(mut smali: Smali) { smali.margin.truncate(smali.margin.len() - INDENT) }
+
+/// Takes back all text from `start` on.
+fn Smali.take_back(mut smali: Smali, start: u64) {
+    smali.out.truncate(start)
+    smali.paid = std.num.min(smali.paid, start)
+}
+
+/// Appends a name of a dex file, in backticks if it holds a space.
+fn Smali.push_name(mut smali: Smali, raw: [u8]) fails { biopsy.Failure } {
+    let start = smali.out.len()
+    push_text(mut smali.out, raw)
+    smali.quote_from(start)?
+}
+
+/// Puts the name that begins at `start` in backticks if it holds a space.
+priv fn Smali.quote_from(mut smali: Smali, start: u64) fails { biopsy.Failure } {
+    let has_space = false
+    let name = smali.out.view_range(start, smali.out.len())
+    for i in 0..name.len() {
+        if name[i] == '\n' || name[i] == '\r' { fail damaged("a name holds the end of a line") }
+        if is_space_at(name, i) { has_space = true }
+    }
+    if !has_space { return }
+    let quoted = name.to_vec()
+    smali.out.truncate(start)
+    smali.out.push_byte('`')
+    smali.out.push_bytes(quoted)
+    smali.out.push_byte('`')
+}
+
+/// Says if a character that Java calls a space separator begins at `i`.
+@inline
+priv fn is_space_at(text: [u8], i: u64) -> bool {
+    text[i] == ' ' || (text[i] >= 0xC2 && is_wide_space(text[i..]))
+}
+
+priv fn is_wide_space(text: [u8]) -> bool {
+    text.starts_with(b"\xC2\xA0") || text.starts_with(b"\xE1\x9A\x80") || text.starts_with(b"\xE2\x80\xAF")
+        || text.starts_with(b"\xE2\x81\x9F") || text.starts_with(b"\xE3\x80\x80")
+        || (text.starts_with(b"\xE2\x80") && text.len() > 2 && text[2] >= 0x80 && text[2] <= 0x8A)
+}
+
+/// Appends a type as the file names it, or with its name from before ProGuard or R8.
+fn push_descriptor(
+    mut out: std.bytes.Bytes,
+    source: Source,
+    type: u64,
+    mut effort: Effort,
+) fails { biopsy.Failure } {
+    let raw = source.file.type_descriptor(type, mut effort)?
+    let .Some(mapping) = source.proguard.mapping else {
+        push_text(mut out, raw)
+        return
+    }
+    let name = std.bytes.Bytes.new()
+    if !push_type_name(mut name, raw) { fail damaged("the name of a type is not valid") }
+    push_name_before(mut name, mapping, 0)
+    effort.spend(name.len())?
+    push_descriptor_of(mut out, name)
+}
+
+/// Appends the descriptor of a type with a name as in Java source.
+pub fn push_descriptor_of(mut out: std.bytes.Bytes, name: [u8]) {
+    let end = name.len()
+    while name[..end].ends_with(b"[]") {
+        end -= 2
+        out.push_byte('[')
+    }
+    for (primitive, letter) in PRIMITIVES {
+        if std.slice.eq(name[..end], primitive) {
+            out.push_byte(letter)
+            return
+        }
+    }
+    out.push_byte('L')
+    for byte in name[..end] { out.push_byte(if byte == '.' { '/' } else { byte }) }
+    out.push_byte(';')
+}
+
+/// Appends a type without any check, as the reference does it in some places.
+fn Smali.push_raw_type(mut smali: Smali, source: Source, type: u64) fails { biopsy.Failure } {
+    push_descriptor(mut smali.out, source, type, mut smali.effort)?
+}
+
+/// Appends a type. Each part of its name that holds a space stands in backticks.
+fn Smali.push_type(mut smali: Smali, source: Source, type: u64) fails { biopsy.Failure } {
+    let start = smali.out.len()
+    smali.push_raw_type(source, type)?
+    let has_space = false
+    let descriptor = smali.out.view_range(start, smali.out.len())
+    let i: u64 = 0
+    while i < descriptor.len() && descriptor[i] == '[' { i += 1 }
+    if i == descriptor.len() { fail damaged("the name of a type is not valid") }
+    if descriptor[i] != 'L' {
+        let is_known = PRIMITIVES.any { p => p.1 == descriptor[i] }
+        if i + 1 != descriptor.len() || !is_known { fail damaged("the name of a type is not valid") }
+        return
+    }
+    let part_at = i + 1
+    for at in i + 1..descriptor.len() {
+        let byte = descriptor[at]
+        if byte == '/' || byte == ';' {
+            if at == part_at { fail damaged("the name of a type is not valid") }
+            part_at = at + 1
+            if byte == ';' && part_at != descriptor.len() { fail damaged("the name of a type is not valid") }
+        } else if byte == '\n' || byte == '\r' {
+            fail damaged("a name holds the end of a line")
+        } else if is_space_at(descriptor, at) {
+            has_space = true
+        }
+    }
+    if descriptor[descriptor.len() - 1] != ';' { fail damaged("the name of a type is not valid") }
+    if has_space { smali.quote_parts(start, i + 1)? }
+}
+
+/// Puts the parts of the type at the end of the text in backticks where needed. The first one begins
+/// `offset` bytes behind `start`.
+priv fn Smali.quote_parts(mut smali: Smali, start: u64, offset: u64) fails { biopsy.Failure } {
+    let descriptor = smali.out.view_range(start, smali.out.len()).to_vec()
+    smali.out.truncate(start + offset)
+    let part_at = smali.out.len()
+    for byte in descriptor[offset..] {
+        if byte == '/' || byte == ';' {
+            smali.quote_from(part_at)?
+            smali.out.push_byte(byte)
+            part_at = smali.out.len()
+        } else {
+            smali.out.push_byte(byte)
+        }
+    }
+}
+
+/// Appends a type with its brackets, `(` and `)`, and the result.
+fn Smali.push_proto(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let proto = source.file.proto(index)?
+    smali.out.push_byte('(')
+    let at: u64 = 0
+    while at < proto.parameters.len() {
+        smali.push_type(source, u16_at(proto.parameters, at)?.to_u64())?
+        at += 2
+    }
+    smali.out.push_byte(')')
+    smali.push_type(source, proto.return_type)?
+}
+
+/// The number of a class in the mapping file, or [NONE].
+priv fn Smali.mapped_class(
+    mut smali: Smali,
+    source: Source,
+    mapping: Mapping,
+    type: u64,
+) -> u32 fails { biopsy.Failure } {
+    smali.name.clear()
+    if !push_type_name(mut smali.name, source.file.type_descriptor(type, mut smali.effort)?) {
+        fail damaged("the name of a type is not valid")
+    }
+    push_name_before(mut smali.name, mapping, 0)
+    mapping.class_number(smali.name)
+}
+
+/// Appends the name of a field that belongs to `class`.
+fn Smali.push_field_name(mut smali: Smali, source: Source, class: u64, field: FieldId) fails { biopsy.Failure } {
+    let raw = source.file.string(field.name, mut smali.effort)?
+    if source.proguard.mapping is .Some(mapping) {
+        let number = smali.mapped_class(source, mapping, class)?
+        smali.name.clear()
+        push_text(mut smali.name, raw)
+        if mapping.field_name(number, smali.name) is .Some(clear) {
+            smali.effort.spend(clear.len.to_u64())?
+            smali.push_name(clear.of(mapping.text))?
+            return
+        }
+    }
+    smali.push_name(raw)?
+}
+
+/// Appends the name of a method that belongs to `class`, without backticks.
+fn Smali.push_raw_method_name(
+    mut smali: Smali,
+    source: Source,
+    class: u64,
+    method: MethodId,
+) fails { biopsy.Failure } {
+    let raw = source.file.string(method.name, mut smali.effort)?
+    if source.proguard.mapping is .Some(mapping) {
+        let number = smali.mapped_class(source, mapping, class)?
+        let proto = source.file.proto(method.proto)?
+        smali.name.clear()
+        push_text(mut smali.name, raw)
+        let parameters_at = smali.name.len()
+        smali.name.push_byte('(')
+        let at: u64 = 0
+        while at < proto.parameters.len() {
+            if at > 0 { smali.name.push_byte(',') }
+            smali.push_java_type(source, mapping, u16_at(proto.parameters, at)?.to_u64())?
+            at += 2
+        }
+        smali.name.push_byte(')')
+        let result_at = smali.name.len()
+        smali.push_java_type(source, mapping, proto.return_type)?
+        let name = smali.name.view_range(0, parameters_at)
+        let parameters = smali.name.view_range(parameters_at, result_at)
+        let result = smali.name.view_range(result_at, smali.name.len())
+        let types = mapping.types_hash(parameters, result)
+        if mapping.method_name(number, name, parameters, result, types) is .Some(clear) {
+            smali.effort.spend(clear.len.to_u64())?
+            smali.out.push_bytes(clear.of(mapping.text))
+            return
+        }
+    }
+    push_text(mut smali.out, raw)
+}
+
+/// Appends a type to the name at hand, as in the mapping file.
+priv fn Smali.push_java_type(
+    mut smali: Smali,
+    source: Source,
+    mapping: Mapping,
+    type: u64,
+) fails { biopsy.Failure } {
+    let start = smali.name.len()
+    if !push_type_name(mut smali.name, source.file.type_descriptor(type, mut smali.effort)?) {
+        fail damaged("the name of a type is not valid")
+    }
+    push_name_before(mut smali.name, mapping, start)
+    smali.effort.spend(smali.name.len() - start)?
+}
+
+fn Smali.push_method_name(mut smali: Smali, source: Source, class: u64, method: MethodId) fails { biopsy.Failure } {
+    let start = smali.out.len()
+    smali.push_raw_method_name(source, class, method)?
+    smali.quote_from(start)?
+}
+
+/// Appends a reference to a field, such as `La/B;->count:I`.
+fn Smali.push_field(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let field = source.file.field(index)?
+    smali.push_type(source, field.class)?
+    smali.out.push_str("->")
+    smali.push_field_name(source, field.class, field)?
+    smali.out.push_byte(':')
+    smali.push_type(source, field.value_type)?
+}
+
+/// Appends a reference to a method, such as `La/B;->run(I)V`.
+fn Smali.push_method(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let method = source.file.method(index)?
+    smali.push_type(source, method.class)?
+    smali.out.push_str("->")
+    smali.push_method_name(source, method.class, method)?
+    smali.push_proto(source, method.proto)?
+}
+
+/// Appends a string with quotes. Characters outside ASCII are written as numbers of 16 bits.
+fn Smali.push_string(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    smali.out.push_byte('"')
+    smali.push_string_content(source, index)?
+    smali.out.push_byte('"')
+}
+
+fn Smali.push_string_content(mut smali: Smali, source: Source, index: u64) fails { biopsy.Failure } {
+    let raw = source.file.text(index, smali.effort.left, mut smali.effort)?
+    let i: u64 = 0
+    while i < raw.len() {
+        let byte = raw[i]
+        if byte < 0x80 {
+            push_char(mut smali.out, byte.to_u32())
+            i += 1
+        } else if byte >> 5 == 6 && i + 1 < raw.len() && raw[i + 1] >> 6 == 2 {
+            push_char(mut smali.out, ((byte.to_u32() & 31) << 6) | (raw[i + 1].to_u32() & 63))
+            i += 2
+        } else if byte >> 4 == 14 && i + 2 < raw.len() && raw[i + 1] >> 6 == 2 && raw[i + 2] >> 6 == 2 {
+            push_char(mut smali.out, half_at(raw, i))
+            i += 3
+        } else {
+            fail damaged("a string is not valid text")
+        }
+    }
+}
+
+/// Appends a character of a string or a constant.
+fn push_char(mut out: std.bytes.Bytes, char: u32) {
+    match char {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\'' | '"' | '\\' => {
+            out.push_byte('\\')
+            out.push_byte(char.to_u8())
+        }
+        _ => {
+            if char >= ' ' && char < 0x7f {
+                out.push_byte(char.to_u8())
+            } else {
+                out.push_str("\\u")
+                out.push_hex(char.to_u64(), 4, .Lower)
+            }
+        }
+    }
+}
+
+/// Appends a number as `0x1f` or `-0x1f`.
+fn push_signed_hex(mut out: std.bytes.Bytes, number: i64) {
+    if number < 0 { out.push_byte('-') }
+    out.push_str("0x")
+    out.push_hex(number.unsigned_abs(), 1, .Lower)
+}
