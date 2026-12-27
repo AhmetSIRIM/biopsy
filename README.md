@@ -84,8 +84,8 @@ programs give the same output.
   `apkanalyzer --help` takes about as long.
 - `apk download-size` is the smallest gain. It packs the whole APK once more, and most of the gain for
   a large APK comes from using more cores. Counted in processor time, biopsy needs about a fifth of
-  apkanalyzer's for Aegis, but still more than three quarters for Element X. With few cores, expect
-  less than the table shows.
+  apkanalyzer's for Aegis, but about four fifths for Element X. With few cores, expect a smaller gain
+  than the table shows.
 - `files list --raw-size --download-size` takes more memory than apkanalyzer for a large APK: 240 MB
   against 218 MB for Element X.
 
