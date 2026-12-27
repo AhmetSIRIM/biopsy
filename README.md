@@ -56,6 +56,40 @@ Give it the mapping files to see the real packages:
 biopsy apk diff --old-mapping old/mapping.txt --new-mapping new/mapping.txt old.apk new.apk
 ```
 
+## Speed
+
+| APK | Command | biopsy | apkanalyzer | Faster | Memory | Cores |
+|---|---|--:|--:|--:|--:|--:|
+| Aegis, 7 MB | `files list` | 4 ms | 397 ms | 89x | 3 MB / 138 MB | 0.5 / 2.6 |
+| Aegis, 7 MB | `manifest print` | 4 ms | 397 ms | 109x | 2 MB / 132 MB | 0.5 / 2.6 |
+| Aegis, 7 MB | `dex packages` | 21 ms | 720 ms | 35x | 19 MB / 393 MB | 0.9 / 3.2 |
+| Aegis, 7 MB | `apk download-size` | 78 ms | 718 ms | 9x | 36 MB / 128 MB | 3.4 / 1.8 |
+| Jellyfin debug build, 33 MB | `files list` | 4 ms | 418 ms | 94x | 3 MB / 137 MB | 0.5 / 2.6 |
+| Jellyfin debug build, 33 MB | `manifest print` | 4 ms | 387 ms | 112x | 3 MB / 143 MB | 0.5 / 2.6 |
+| Jellyfin debug build, 33 MB | `dex packages` | 95 ms | 2.94 s | 31x | 178 MB / 955 MB | 1.7 / 2.1 |
+| Jellyfin debug build, 33 MB | `apk download-size` | 158 ms | 1.22 s | 8x | 70 MB / 130 MB | 5.2 / 1.5 |
+| Element X, 117 MB | `files list` | 4 ms | 398 ms | 109x | 3 MB / 138 MB | 0.5 / 2.7 |
+| Element X, 117 MB | `manifest print` | 4 ms | 383 ms | 106x | 3 MB / 132 MB | 0.5 / 2.6 |
+| Element X, 117 MB | `dex packages` | 62 ms | 1.51 s | 24x | 86 MB / 730 MB | 1.3 / 3.0 |
+| Element X, 117 MB | `apk download-size` | 859 ms | 5.87 s | 7x | 70 MB / 131 MB | 6.1 / 1.1 |
+
+Memory and cores are those of biopsy / apkanalyzer: the peak memory, and the processor time divided
+by the time that passed. Every time is the median of 10 runs after one that is not counted, on a
+MacBook with an M4 Max (14 cores) without other heavy work, with apkanalyzer 24.0 on Java 17. Both
+programs give the same output.
+
+- Most of the time of a short command is the start of Java, which biopsy does not need.
+- `apk download-size` is the smallest gain. It packs the whole APK once more, and biopsy uses more
+  cores for it.
+- `files list --download-size` takes a little more memory than apkanalyzer for a large APK: 240 MB
+  against 218 MB for Element X.
+
+To measure it yourself:
+
+```sh
+go run ./cmd/measure -apkanalyzer "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" apks/*.apk
+```
+
 ## The same output
 
 `scripts/compare.sh` runs the commands of `scripts/commands.txt` with both programs on real apps
