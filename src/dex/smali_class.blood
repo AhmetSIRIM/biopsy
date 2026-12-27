@@ -79,6 +79,11 @@ priv fn Written.add(mut written: Written, text: std.bytes.Bytes, hash: u64, star
     true
 }
 
+/// Tells where the last member lies now that its text has moved.
+priv fn Written.move_last(mut written: Written, start: u64, end: u64) {
+    written.spans[written.spans.len() - 1] = (start, end)
+}
+
 /// Says if there is an equal member.
 priv fn Written.has(written: Written, text: std.bytes.Bytes, start: u64, hash: u64) -> bool {
     let member = text.view_range(start, text.len())
@@ -334,7 +339,8 @@ priv fn Smali.add_fields(
             smali.take_back(start)
             smali.out.push_str("# There is both a static and instance field with this signature.\n")
             smali.out.push_str("# You will need to rename one of these fields, including all references.\n")
-            let _ = smali.push_field_head(source, class, parts)?
+            let at = smali.push_field_head(source, class, parts)?
+            written.move_last(at, smali.out.len())
         }
         if shown is .Some(at) {
             let c = source.file.cursor(at)?
@@ -396,7 +402,8 @@ priv fn Smali.add_methods(
             smali.take_back(start)
             smali.out.push_str("# There is both a direct and virtual method with this signature.\n")
             smali.out.push_str("# You will need to rename one of these methods, including all references.\n")
-            let _ = smali.push_method_head(source, class, parts)?
+            let at = smali.push_method_head(source, class, parts)?
+            written.move_last(at, smali.out.len())
         }
         smali.add_method_body(source, class, parts)?
         if is_repeated { smali.margin.clear() }

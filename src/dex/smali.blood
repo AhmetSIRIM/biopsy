@@ -73,14 +73,17 @@ fn Source.class_code(
 }
 
 /// The number of the first class with this name.
-priv fn Source.find_class(source: Source, wanted: [u8], mut effort: Effort) -> Option<u64> fails { biopsy.Failure } {
+fn Source.find_class(source: Source, wanted: [u8], mut effort: Effort) -> Option<u64> fails { biopsy.Failure } {
     let name = std.bytes.Bytes.new()
     for i in 0..source.file.classes.count {
         effort.spend(1)?
         name.clear()
         let descriptor = source.file.type_descriptor(source.file.class(i)?.class, mut effort)?
         if !push_type_name(mut name, descriptor) { continue }
-        if source.proguard.mapping is .Some(mapping) { push_name_before(mut name, mapping, 0) }
+        if source.proguard.mapping is .Some(mapping) {
+            push_name_before(mut name, mapping, 0)
+            effort.spend(name.len())?
+        }
         if std.slice.eq(name, wanted) { return .Some(i) }
     }
     .None

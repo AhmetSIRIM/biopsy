@@ -437,6 +437,25 @@ test "members that are there twice are marked" {
         """
 }
 
+test "a member that is there twice behind one of the other kind is marked" {
+    let data = SampleDex {
+        classes: [SampleClass { name: "LA;", static_fields: [0], instance_fields: [0, 0, 0] }]
+        fields: [SampleField { class: "LA;", name: "f" }]
+    }.write()
+    let text = smali(data, "A", .None)?
+    assert text.contains("# There is both a static and instance field with this signature.\n")
+    assert text.ends_with("""
+        .field public f:I
+
+        # duplicate field ignored
+        # .field public f:I
+
+        # duplicate field ignored
+        # .field public f:I
+
+        """)
+}
+
 test "a mapping gives the original names" {
     let mapped = proguard(MAPPING, [], [])?
     let method = mapped_smali(first_dex(), "com.example.Start", .Some("start(I[B)J"), mapped)?
@@ -459,6 +478,14 @@ test "there are limits for the code of a class" {
     assert (try source.class_code(0, .None, 100, mut effort)).is_err()
     effort.left = 100
     assert (try source.class_code(0, .None, 1000, mut effort)).is_err()
+
+    // A long name in a mapping file takes its share too.
+    let mapping = "${"long.".repeat(1000)}Name -> app.Main:\n"
+    let mapped = Source { file: File.open(data, 0)?, proguard: proguard(std.bytes.of_str(mapping), [], [])? }
+    effort.left = 1000
+    assert (try mapped.find_class(b"no.such.Class", mut effort)).is_err()
+    effort.left = 10000
+    assert mapped.find_class(b"no.such.Class", mut effort)? == .None
 }
 
 test "damaged code is refused or written, but never crashes" (seed: u64) {

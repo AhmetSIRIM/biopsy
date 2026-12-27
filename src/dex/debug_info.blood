@@ -102,6 +102,7 @@ fn File.debug_reader(
     let info = start
     let variables: Vec<Variable> = Vec.filled(code.registers, Variable {})
     let known: Vec<Variable> = []
+    if parameters.proto.parameters.len() / 2 > code.registers { fail damaged("a method has more parameters than registers") }
     if !parameters.is_static {
         known.push(Variable { is_this: true, type: .Some(parameters.class.to_u32()) })
     }

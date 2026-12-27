@@ -216,6 +216,7 @@ priv fn Body.add_targets(mut body: Body, opcodes: Opcodes, mut effort: Effort) f
                     } else {
                         let units = body.code.instruction(cases_at.to_u64(), opcodes)?.units
                         effort.spend(units)?
+                        if units > (std.u32.MAX - end).to_u64() { fail damaged("the switches of a method are too large") }
                         target = end
                         is_valid = true
                         body.repeated.push(RepeatedCases { at: cases_at.to_u64(), address: end, switch: address })

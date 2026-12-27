@@ -36,7 +36,11 @@ fn Smali.end(mut smali: Smali) fails { biopsy.Failure } {
     smali.out.push_byte('\n')
     smali.effort.spend(smali.out.len() - smali.paid)?
     smali.paid = smali.out.len()
-    if smali.paid > smali.longest {
+    smali.check_len()?
+}
+
+fn Smali.check_len(smali: Smali) fails { biopsy.Failure } {
+    if smali.out.len() > smali.longest {
         fail biopsy.Failure { message: "the code is far too long for the size of its dex file" }
     }
 }
@@ -134,6 +138,7 @@ pub fn push_descriptor_of(mut out: std.bytes.Bytes, name: [u8]) {
 /// Appends a type without any check, as the reference does it in some places.
 fn Smali.push_raw_type(mut smali: Smali, source: Source, type: u64) fails { biopsy.Failure } {
     push_descriptor(mut smali.out, source, type, mut smali.effort)?
+    smali.check_len()?
 }
 
 /// Appends a type. Each part of its name that holds a space stands in backticks.
@@ -226,6 +231,7 @@ priv fn Smali.mapped_class(
         fail damaged("the name of a type is not valid")
     }
     push_name_before(mut smali.name, mapping, 0)
+    smali.effort.spend(smali.name.len())?
     mapping.class_number(smali.name)
 }
 
@@ -347,6 +353,7 @@ fn Smali.push_string_content(mut smali: Smali, source: Source, index: u64) fails
             fail damaged("a string is not valid text")
         }
     }
+    smali.check_len()?
 }
 
 /// Appends a character of a string or a constant.
