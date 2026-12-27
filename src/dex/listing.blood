@@ -190,19 +190,25 @@ priv fn Lister.name_types(mut lister: Lister, source: Source) fails { biopsy.Fai
 
 /// Gives the type whose name was appended to the text at `start` its name from before.
 priv fn Lister.map_type(mut lister: Lister, mapping: Mapping, start: u64) {
-    let end = lister.listing.text.len()
+    push_name_before(mut lister.listing.text, mapping, start)
+    let name = lister.listing.text.view_range(start, lister.listing.text.len())
+    lister.mapped.push(mapping.class_number(name))
+}
+
+/// Replaces the name of a type at the end of `text`, which begins at `start`, by the one from before
+/// ProGuard or R8.
+fn push_name_before(mut text: std.bytes.Bytes, mapping: Mapping, start: u64) {
+    let end = text.len()
     let dimensions: u64 = 0
-    while end >= start + 2 && std.slice.eq(lister.listing.text.view_range(end - 2, end), b"[]") {
+    while end >= start + 2 && std.slice.eq(text.view_range(end - 2, end), b"[]") {
         end -= 2
         dimensions += 1
     }
-    if mapping.class_name(lister.listing.text.view_range(start, end)) is .Some(clear) {
-        lister.listing.text.truncate(start)
-        lister.listing.text.push_bytes(clear.of(mapping.text))
-        for _ in 0..dimensions { lister.listing.text.push_str("[]") }
+    if mapping.class_name(text.view_range(start, end)) is .Some(clear) {
+        text.truncate(start)
+        text.push_bytes(clear.of(mapping.text))
+        for _ in 0..dimensions { text.push_str("[]") }
     }
-    let name = lister.listing.text.view_range(start, lister.listing.text.len())
-    lister.mapped.push(mapping.class_number(name))
 }
 
 priv fn Lister.type_name(lister: Lister, index: u64) -> Span fails { biopsy.Failure } {
@@ -462,7 +468,7 @@ priv fn Lister.add_declared_fields(
     move values: StaticValues,
     mut declared: Declared,
 ) -> u64 fails { biopsy.Failure } {
-    let annotations = source.file.field_annotations(class)?
+    let annotations = source.file.annotated_members(class, .Field)?
     let total: u64 = 0
     let previous: u64 = 0
     for i in 0..count {
@@ -472,7 +478,8 @@ priv fn Lister.add_declared_fields(
         let size = field.declared_size + REFERENCE_SIZE
         if values.left > 0 { size += values.next_size(mut lister.effort)? }
         if repeated { continue }
-        if annotations.cover(source.file, field.index, mut lister.effort)? { size += 8 }
+        let set = annotations.find(source.file, field.index, mut lister.effort)?
+        if source.file.annotation_count(set)? > 0 { size += 8 }
         lister.add_field(source, field.index, .Declared, size)?
         if source.file.field(field.index)?.class == class.class { declared.add(field.index) }
         total += size

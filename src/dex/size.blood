@@ -87,37 +87,59 @@ fn StaticValues.next_size(mut values: StaticValues, mut effort: Effort) -> u64 f
     values.cursor.at - start
 }
 
-/// The annotated fields of a class, sorted by their number.
+/// The annotated members of a class of one kind, sorted by their number.
 @derive(Copy)
-struct FieldAnnotations {
+struct MemberAnnotations {
     at: u64 = 0
     left: u64 = 0
 }
 
-fn File.field_annotations(file: File, class: ClassDef) -> FieldAnnotations fails { biopsy.Failure } {
-    if class.annotations_at == ABSENT { return FieldAnnotations {} }
-    FieldAnnotations { at: class.annotations_at + 16, left: u32_at(file.data, class.annotations_at + 4)?.to_u64() }
+/// The parts of a class or method that annotations can belong to, in the order of their lists.
+@derive(Copy)
+enum Annotated {
+    Field
+    Method
+    Parameters
 }
 
-/// Says if a field has annotations. The fields have to be asked for in rising order.
-fn FieldAnnotations.cover(
-    mut list: FieldAnnotations,
+/// Finds the list of the annotated members of a class.
+fn File.annotated_members(file: File, class: ClassDef, kind: Annotated) -> MemberAnnotations fails { biopsy.Failure } {
+    if class.annotations_at == ABSENT { return MemberAnnotations {} }
+    let fields = u32_at(file.data, class.annotations_at + 4)?.to_u64()
+    let methods = u32_at(file.data, class.annotations_at + 8)?.to_u64()
+    let first = class.annotations_at + 16
+    match kind {
+        .Field => MemberAnnotations { at: first, left: fields },
+        .Method => MemberAnnotations { at: first + fields * 8, left: methods },
+        .Parameters => MemberAnnotations {
+            at: first + (fields + methods) * 8
+            left: u32_at(file.data, class.annotations_at + 12)?.to_u64()
+        },
+    }
+}
+
+/// How many annotations a set has.
+fn File.annotation_count(file: File, set: u64) -> u64 fails { biopsy.Failure } {
+    if set == ABSENT { 0 } else { u32_at(file.data, set)?.to_u64() }
+}
+
+/// Where the annotations of a member lie, [ABSENT] if it has none. The members have to be asked for
+/// in rising order.
+fn MemberAnnotations.find(
+    mut list: MemberAnnotations,
     file: File,
-    field: u64,
+    member: u64,
     mut effort: Effort,
-) -> bool fails { biopsy.Failure } {
+) -> u64 fails { biopsy.Failure } {
     while list.left > 0 {
         effort.spend(1)?
-        let listed = u32_at(file.data, list.at)?
-        if listed == field {
-            let set = u32_at(file.data, list.at + 4)?.to_u64()
-            return set != ABSENT && u32_at(file.data, set)? > 0
-        }
-        if listed > field { return false }
+        let listed = u32_at(file.data, list.at)?.to_u64()
+        if listed == member { return u32_at(file.data, list.at + 4)?.to_u64() }
+        if listed > member { return ABSENT }
         list.at += 8
         list.left -= 1
     }
-    false
+    ABSENT
 }
 
 /// Bytes of the code of a method, with its exception handlers but without debug information.
