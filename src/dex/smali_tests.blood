@@ -1,0 +1,531 @@
+namespace biopsy.dex
+
+/// The code of a method with four registers; `this` lies in the last one.
+priv fn method_code(units: [u16], debug_at: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for unit in [4u16, 1, 0, 0] { out.push_u16_le(unit) }
+    out.push_u32_le(debug_at)
+    out.push_u32_le(units.len().to_u32())
+    for unit in units { out.push_u16_le(unit) }
+    out
+}
+
+/// A class with one method, and with other members to refer to.
+priv fn with_code(move code: Vec<u8>) -> Vec<u8> {
+    SampleDex {
+        classes: [SampleClass { name: "LA;", methods: [0] }]
+        fields: [SampleField { class: "LA;", name: "f" }]
+        methods: [
+            SampleMethod { class: "LA;", name: "run", code }
+            SampleMethod { class: "LB;", name: "call", result: "I", parameters: ["J"] }
+        ]
+    }.write()
+}
+
+/// The code of a class, or of its method with this name and types. Empty if it is not there.
+priv fn smali(data: [u8], class: str, method: Option<str>) -> str fails { biopsy.Failure } {
+    mapped_smali(data, class, method, no_proguard())?
+}
+
+priv fn mapped_smali(
+    data: [u8],
+    class: str,
+    method: Option<str>,
+    proguard: Proguard,
+) -> str fails { biopsy.Failure } {
+    let reserve = RESERVE
+    let request = CodeRequest.new(class, method, proguard)
+    match File.open(data, 0)?.code_of(1, mut reserve, proguard, request)? {
+        .Some(text) => std.text.from_utf8_lossy(text),
+        .None => "",
+    }
+}
+
+/// The lines between the first instruction of a method and its end.
+priv fn instructions(units: [u16]) -> str fails { biopsy.Failure } {
+    let text = smali(with_code(method_code(units, 0)), "A", .Some("run()V"))?
+    text[".method public run()V\n    .registers 4\n\n".len()..text.len() - "\n.end method\n".len()].clone()
+}
+
+/// Puts `more` at the end of a dex file, on an even address, and returns where it lies.
+priv fn append(mut data: Vec<u8>, more: [u8]) -> u64 {
+    while data.len() % 4 != 0 { data.push(0) }
+    let at = data.len()
+    data.push_bytes(more)
+    put_u32(mut data, 32, data.len())
+    at
+}
+
+test "a class is written with its members, their values and annotations" {
+    assert smali(first_dex(), "app.Main", .None)? == """
+        .class Lapp/Main;
+
+        # interfaces
+        .implements Lapp/Main;
+
+
+        # static fields
+        .field public count:I = 0x12c
+
+        .field public names:[[Ljava/lang/String; = {
+            true,
+            null
+        }
+            .annotation runtime Lapp/Main;
+            .end annotation
+        .end field
+
+
+        # instance fields
+        .field public self:Lapp/Main;
+
+
+        # direct methods
+        .method public <init>()V
+            .registers 1
+
+            nop
+
+            return-void
+        .end method
+
+        .method public run(I[B)J
+            .registers 1
+
+            :catch_0
+            :catchall_0
+            :try_start_0
+            nop
+
+            return-void
+            :try_end_2
+            .catch Lapp/Main; {:try_start_0 .. :try_end_2} :catch_0
+            .catchall {:try_start_0 .. :try_end_2} :catchall_0
+        .end method
+
+        """
+    assert smali(first_dex(), "app.Empty", .None)? == ".class Lapp/Empty;\n"
+}
+
+test "a method is found by its name and types" {
+    let run = smali(first_dex(), "app.Main", .Some("run(I[B)J"))?
+    assert run.starts_with(".method public run(I[B)J\n") && run.ends_with("\n.end method\n")
+    assert smali(first_dex(), "app.Main", .Some("run(I)J"))? == ""
+    assert smali(first_dex(), "app.Main", .Some("run"))? == ""
+    assert smali(first_dex(), "app.Missing", .None)? == ""
+    // A class that is only used has no code here.
+    assert smali(first_dex(), "lib.Other", .None)? == ""
+}
+
+test "only some places put a type with a space in backticks" {
+    let method = SampleMethod { class: "LA;", name: "f", result: "LB c;", parameters: ["LB c;"] }
+    let without_code = SampleDex { classes: [SampleClass { name: "LA;", methods: [0] }], methods: [method.clone()] }.write()
+    let head = ".method public f(L`B c`;)LB c;\n.end method\n"
+    assert smali(without_code, "A", .Some("f(LB c;)LB c;"))? == head
+    assert smali(without_code, "A", .Some("f(L`B c`;)L`B c`;"))? == ""
+    method.code = method_code([0], 0)
+    let with_code = SampleDex { classes: [SampleClass { name: "LA;", methods: [0] }], methods: [method] }.write()
+    assert smali(with_code, "A", .Some("f(LB c;)LB c;"))?.starts_with(".method public f(L`B c`;)L`B c`;\n")
+}
+
+test "each layout of an instruction has its registers, numbers and references" {
+    let cases: [([u16], str); 35] = [
+        ([0x000e], "return-void"),
+        ([0x3201], "move v2, p0"),
+        ([0xf212], "const/4 v2, -0x1"),
+        ([0x030f], "return p0"),
+        ([0x0102, 0x0003], "move/from16 v1, p0"),
+        ([0x0003, 0x0104, 0x0002], "move/16 p257, v2"),
+        ([0x0113, 0x8000], "const/16 v1, -0x8000"),
+        ([0x0115, 0x3f80], "const/high16 v1, 0x3f800000    # 1.0f"),
+        ([0x0119, 0x4000], "const-wide/high16 v1, 0x4000000000000000L    # 2.0"),
+        ([0x0114, 0x0fdb, 0x4049], "const v1, 0x40490fdb    # (float)Math.PI"),
+        ([0x0117, 0xffff, 0x7fff], "const-wide/32 v1, 0x7fffffff"),
+        ([0x0118, 1, 0, 1, 0], "const-wide v1, 0x100000001L"),
+        ([0x011a, 6], "const-string v1, \"run\""),
+        ([0x011b, 6, 0], "const-string/jumbo v1, \"run\""),
+        ([0x011c, 3], "const-class v1, LB;"),
+        ([0x1022, 0], "new-instance p13, LA;"),
+        ([0x3120, 0], "instance-of v1, p0, LA;"),
+        ([0x0163, 0], "sget-boolean v1, LA;->f:I"),
+        ([0x3159, 0], "iput v1, p0, LA;->f:I"),
+        ([0x0190, 0x0302], "add-int v1, v2, p0"),
+        ([0x21d0, 0xff00], "add-int/lit16 v1, v2, -0x100"),
+        ([0x01d8, 0x8002], "add-int/lit8 v1, v2, -0x80"),
+        ([0x3071, 1, 0x0210], "invoke-static {v0, v1, v2}, LB;->call(J)I"),
+        ([0x5471, 1, 0x3210], "invoke-static {v0, v1, v2, p0, p1}, LB;->call(J)I"),
+        ([0x0271, 1, 0], "invoke-static {}, LB;->call(J)I"),
+        ([0x0277, 1, 1], "invoke-static/range {v1 .. v2}, LB;->call(J)I"),
+        ([0x0077, 1, 1], "invoke-static/range {}, LB;->call(J)I"),
+        ([0x1024, 0, 0], "filled-new-array {v0}, LA;"),
+        // Numbers that no list has, and instructions that no app may have.
+        ([0x011a, 99], "#Invalid reference\n    #const-string v1, string@99\n    nop"),
+        ([0x0077, 99, 1], "#Invalid reference\n    #invoke-static/range {}, method@99\n    nop"),
+        ([0x31e3, 8], "#disallowed odex opcode\n    #iget-quick v1, p0, field@0x8\n    nop"),
+        ([0x10e9, 7, 0], "#disallowed odex opcode\n    #invoke-virtual-quick {v0}, vtable@7\n    nop"),
+        ([0x003e], "#unknown opcode: 0x3e\n    nop"),
+        ([0x0500], "#unknown opcode: 0x500\n    nop"),
+        ([0x011f, 0], "check-cast v1, LA;"),
+    ]
+    for (units, expected) in cases {
+        assert instructions(units)? == "    $expected"
+    }
+}
+
+test "instructions may not be cut off" {
+    assert (try instructions([])).is_err()
+    assert (try instructions([0x0113])).is_err()
+    // The data of an array says that it is longer than the code.
+    assert (try instructions([0x0300, 4, 0xffff, 0xffff])).is_err()
+    assert (try instructions([0x0100, 1, 0, 0])).is_err()
+}
+
+test "jumps, switches and arrays get labels" {
+    // if-eqz back to the start, goto to itself.
+    assert instructions([0x0000, 0x0138, 0xffff, 0x0028])? == """
+            :cond_0
+            nop
+
+            if-eqz v1, :cond_0
+
+            :goto_3
+            goto :goto_3
+        """
+    // A packed switch and its cases behind it.
+    assert instructions([0x012b, 4, 0, 0x000e, 0x0100, 2, 5, 0, 3, 0, 0, 0])? == """
+            :pswitch_0
+            packed-switch v1, :pswitch_data_4
+
+            :pswitch_3
+            return-void
+
+            :pswitch_data_4
+            .packed-switch 0x5
+                :pswitch_3
+                :pswitch_0
+            .end packed-switch
+        """
+    // Two sparse switches that share the cases: the second one gets a copy.
+    assert instructions([0x012c, 8, 0, 0x012c, 5, 0, 0x000e, 0, 0x0200, 1, 0xffff, 0xffff, 6, 0])? == """
+            sparse-switch v1, :sswitch_data_8
+
+            sparse-switch v1, :sswitch_data_e
+
+            :sswitch_6
+            return-void
+
+            nop
+
+            :sswitch_data_8
+            .sparse-switch
+                -0x1 -> :sswitch_6
+            .end sparse-switch
+
+            :sswitch_9
+            :sswitch_data_e
+            .sparse-switch
+                -0x1 -> :sswitch_9
+            .end sparse-switch
+        """
+    assert instructions([0x0126, 4, 0, 0x000e, 0x0300, 4, 2, 0, 0, 0x3f80, 1, 0])? == """
+            fill-array-data v1, :array_4
+
+            return-void
+
+            :array_4
+            .array-data 4
+                0x3f800000    # 1.0f
+                0x1
+            .end array-data
+        """
+    // The data is not there, or is of another kind.
+    assert instructions([0x0126, 3, 0, 0x000e])? == """
+            #invalid payload reference
+            #fill-array-data v1, :array_3
+            nop
+
+            :array_3
+            return-void
+        """
+}
+
+test "lines and variables stand before their instruction" {
+    let data = with_code(method_code([0, 0x000e], 0))
+    // Line 7 and no names. The prologue ends, and the variable `f` of type `int` begins and ends.
+    // On the next line it begins again and `this` ends. The source changes, and the last line lies
+    // past the end.
+    let info = append(mut data, [7, 0, 7, 3, 1, 6, 2, 14, 5, 1, 30, 6, 1, 5, 3, 9, 8, 45, 0])
+    let code_at = std.bytes.find(data, 0, data.len(), method_code([0, 0x000e], 0))
+    put_u32(mut data, code_at + 8, info)
+    assert smali(data, "A", .Some("run()V"))? == """
+        .method public run()V
+            .registers 4
+
+            .prologue
+            .line 7
+            .local v1, "f":I
+            .end local v1    # "f":I
+            nop
+
+            .source "call"
+            .line 8
+            .restart local v1    # "f":I
+            .end local p0    # "this":LA;
+            return-void
+        .end method
+
+        """
+}
+
+/// A class whose only field has an array of these constants as its value.
+priv fn with_values(count: u8, constants: [u8]) -> Vec<u8> {
+    let values: Vec<u8> = [1, 0x1c, count]
+    values.push_bytes(constants)
+    SampleDex {
+        classes: [SampleClass { name: "LA;", static_fields: [0], values }]
+        fields: [SampleField { class: "LA;", name: "a\"b" }]
+        methods: [SampleMethod { class: "LA;", name: "run" }]
+    }.write()
+}
+
+test "each kind of constant has its own form" {
+    let numbers = with_values(11, [
+        0x00, 0xff, 0x22, 0x00, 0x80, 0x03, 10, 0x23, 0xe9, 0x00, 0x03, 0x27, 0x04, 0x85, 0x64, 0, 0, 0, 0x80,
+        0x06, 1, 0x30, 0x80, 0x3f, 0x31, 0xf8, 0xbf, 0x1f, 0x3f,
+    ])
+    assert smali(numbers, "A", .None)? == """
+        .class LA;
+
+
+        # static fields
+        .field public a"b:I = {
+            -0x1t,
+            -0x8000s,
+            '\\n',
+            '\\u00e9',
+            '\\'',
+            -0x7b,
+            -0x80000000,
+            0x1L,
+            1.0f,
+            -1.5,
+            false
+        }
+
+        """
+    // The entries of the lists, an empty array, and an annotation with one value.
+    let others = with_values(8, [
+        0x17, 3, 0x18, 1, 0x19, 0, 0x1a, 0, 0x1b, 0, 0x1c, 0, 0x1d, 0, 1, 4, 0x1e, 0x1e,
+    ])
+    assert smali(others, "A", .None)? == """
+        .class LA;
+
+
+        # static fields
+        .field public a"b:I = {
+            "a\\"b",
+            I,
+            LA;->a"b:I,
+            LA;->run()V,
+            .enum LA;->a"b:I,
+            {},
+            .subannotation LA;
+                run = null
+            .end subannotation,
+            null
+        }
+
+        """
+    assert (try smali(with_values(1, [0x05]), "A", .None)).is_err()
+    assert (try smali(with_values(1, [0x17, 99]), "A", .None)).is_err()
+    // A `byte` of two bytes.
+    assert (try smali(with_values(1, [0x20, 0, 0]), "A", .None)).is_err()
+}
+
+/// Gives a dex file a list of its parts: each has a kind, a count and an address.
+priv fn set_parts(mut data: Vec<u8>, parts: [(u32, u32, u64)]) {
+    let list: Vec<u8> = []
+    list.push_u32_le(parts.len().to_u32())
+    for (kind, count, at) in parts {
+        list.push_u32_le(kind)
+        list.push_u32_le(count)
+        list.push_u32_le(at.to_u32())
+    }
+    let at = append(mut data, list)
+    put_u32(mut data, 52, at)
+}
+
+test "newer files can call what a method returns" {
+    let data = with_code(method_code([0x10fc, 0, 0x0001, 0x01fe, 0, 0x20fa, 1, 0x0021, 0, 0x01ff, 1], 0))
+    // Before version 38 these instructions do not exist.
+    assert smali(data, "A", .Some("run()V"))?.contains("#unknown opcode: 0xfc")
+    data[6] = '9'
+    let handles = append(mut data, [4, 0, 0, 0, 1, 0, 0, 0])
+    let site = append(mut data, [4, 0x16, 0, 0x17, 6, 0x15, 1, 0x04, 3])
+    let sites = append(mut data, [0, 0, 0, 0])
+    put_u32(mut data, sites, site)
+    set_parts(mut data, [(7, 1, sites), (8, 1, handles)])
+    assert smali(data, "A", .Some("run()V"))? == """
+        .method public run()V
+            .registers 4
+
+            invoke-custom {v1}, call_site_0("run", (J)I, 0x3)@LB;->call(J)I
+
+            const-method-handle v1, invoke-static@LB;->call(J)I
+
+            invoke-polymorphic {v1, v2}, LB;->call(J)I, ()V
+
+            const-method-type v1, (J)I
+        .end method
+
+        """
+}
+
+test "the limits on what apps may use are shown" {
+    let data = with_code(method_code([0x000e], 0))
+    // The size, the place of the list of the only class, and that list.
+    for (value, expected) in [(2u8, "blacklist "), (15, "refused"), (24, "whitelist core-platform-api test-api ")] {
+        let limited = data.clone()
+        let part = append(mut limited, [9, 0, 0, 0, 8, 0, 0, 0, value])
+        set_parts(mut limited, [(0xF000, 1, part)])
+        let text: Option<str> = try smali(limited, "A", .Some("run()V"))
+        if value & 7 == 7 {
+            assert text is .None
+        } else {
+            assert text is .Some(t) && t.starts_with(".method public ${expected}run()V")
+        }
+    }
+}
+
+test "members that are there twice are marked" {
+    let data = SampleDex {
+        classes: [SampleClass { name: "LA;", static_fields: [0, 0], instance_fields: [0], methods: [0, 0] }]
+        fields: [SampleField { class: "LA;", name: "f" }]
+        methods: [SampleMethod { class: "LA;", name: "run", code: method_code([0x000e], 0) }]
+    }.write()
+    assert smali(data, "A", .None)? == """
+        .class LA;
+
+
+        # static fields
+        .field public f:I
+
+        # duplicate field ignored
+        # .field public f:I
+
+
+        # instance fields
+        # There is both a static and instance field with this signature.
+        # You will need to rename one of these fields, including all references.
+        .field public f:I
+
+
+        # direct methods
+        .method public run()V
+            .registers 4
+
+            return-void
+        .end method
+
+        # duplicate method ignored
+        # .method public run()V
+        #     .registers 4
+
+        #     return-void
+        # .end method
+
+        """
+}
+
+test "a member that is there twice behind one of the other kind is marked" {
+    let data = SampleDex {
+        classes: [SampleClass { name: "LA;", static_fields: [0], instance_fields: [0, 0, 0] }]
+        fields: [SampleField { class: "LA;", name: "f" }]
+    }.write()
+    let text = smali(data, "A", .None)?
+    assert text.contains("# There is both a static and instance field with this signature.\n")
+    assert text.ends_with("""
+        .field public f:I
+
+        # duplicate field ignored
+        # .field public f:I
+
+        # duplicate field ignored
+        # .field public f:I
+
+        """)
+
+    let with_methods = SampleDex {
+        classes: [SampleClass { name: "LA;", methods: [0], virtual_methods: [0, 0, 0] }]
+        methods: [SampleMethod { class: "LA;", name: "run" }]
+    }.write()
+    let methods = smali(with_methods, "A", .None)?
+    assert methods.contains("# There is both a direct and virtual method with this signature.\n")
+    assert methods.ends_with("""
+        .method public run()V
+        .end method
+
+        # duplicate method ignored
+        # .method public run()V
+        # .end method
+
+        # duplicate method ignored
+        # .method public run()V
+        # .end method
+
+        """)
+}
+
+test "a mapping gives the original names" {
+    let mapped = proguard(MAPPING, [], [])?
+    let method = mapped_smali(first_dex(), "com.example.Start", .Some("start(I[B)J"), mapped)?
+    assert method.starts_with(".method public start(I[B)J\n")
+    // The name in the file works too.
+    let class = mapped_smali(first_dex(), "app.Main", .None, mapped)?
+    assert class.starts_with(".class Lcom/example/Start;\n")
+    assert class.contains(".field public titles:[[Ljava/lang/String;")
+}
+
+test "there are limits for the code of a class" {
+    let many = Vec.filled(MOST_MARKS + 1, 0x0028u16)
+    let error = (try instructions(many)).err()
+    assert error is .Some(e) && e.message.contains("too many labels")
+
+    let data = first_dex()
+    let source = Source { file: File.open(data, 0)?, proguard: no_proguard() }
+    let effort = Effort { left: 1000000 }
+    assert (try source.class_code(0, .None, 1000, mut effort)).is_ok()
+    assert (try source.class_code(0, .None, 100, mut effort)).is_err()
+    effort.left = 100
+    assert (try source.class_code(0, .None, 1000, mut effort)).is_err()
+
+    // A long name in a mapping file takes its share too.
+    let mapping = "${"long.".repeat(1000)}Name -> app.Main:\n"
+    let mapped = Source { file: File.open(data, 0)?, proguard: proguard(std.bytes.of_str(mapping), [], [])? }
+    effort.left = 1000
+    assert (try mapped.find_class(b"no.such.Class", mut effort)).is_err()
+    effort.left = 10000
+    assert mapped.find_class(b"no.such.Class", mut effort)? == .None
+}
+
+test "damaged code is refused or written, but never crashes" (seed: u64) {
+    let whole = first_dex()
+    let info = append(mut whole, [7, 2, 1, 2, 7, 3, 0, 6, 2, 14, 5, 0, 30, 6, 0, 5, 0, 9, 8, 45, 0])
+    let code_at = std.bytes.find(whole, 0, whole.len(), code(true))
+    put_u32(mut whole, code_at + 8, info)
+    let state = seed * 7919 + 1
+    let read: u64 = 0
+    let refused: u64 = 0
+    for round in 0..1500 {
+        let data = whole.clone()
+        for _ in 0..round % 4 + 1 {
+            state = (state * 1103515245 + 12345) & 2147483647
+            let at = 120 + (state >> 8) % (data.len() - 120)
+            state = (state * 1103515245 + 12345) & 2147483647
+            data[at] = if state >> 28 < 3 { 255 } else { ((state >> 16) & 255).to_u8() }
+        }
+        let text: Option<str> = try smali(data, "app.Main", .None)
+        if text.is_some() { read += 1 } else { refused += 1 }
+    }
+    assert read > 0 && refused > 0
+}

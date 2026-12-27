@@ -1,0 +1,510 @@
+namespace biopsy.dex
+
+const ACC_STATIC: u32 = 0x8
+const ACC_FINAL: u32 = 0x10
+
+/// The names of the access flags, in the order in which they are written.
+const CLASS_FLAGS: [(u32, str); 10] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (ACC_STATIC, "static "), (ACC_FINAL, "final "),
+    (0x200, "interface "), (0x400, "abstract "), (0x1000, "synthetic "), (0x2000, "annotation "), (0x4000, "enum "),
+]
+const FIELD_FLAGS: [(u32, str); 9] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (ACC_STATIC, "static "), (ACC_FINAL, "final "),
+    (0x40, "volatile "), (0x80, "transient "), (0x1000, "synthetic "), (0x4000, "enum "),
+]
+const METHOD_FLAGS: [(u32, str); 14] = [
+    (0x1, "public "), (0x2, "private "), (0x4, "protected "), (ACC_STATIC, "static "), (ACC_FINAL, "final "),
+    (0x20, "synchronized "), (0x40, "bridge "), (0x80, "varargs "), (0x100, "native "), (0x400, "abstract "),
+    (0x800, "strictfp "), (0x1000, "synthetic "), (0x10000, "constructor "), (0x20000, "declared-synchronized "),
+]
+
+/// The number of the part of a dex file with the restrictions on what apps may use of Android.
+const HIDDEN_API_PART: u16 = 0xF000
+
+/// These restrictions share three bits, where the last value stands for none at all.
+const RESTRICTIONS: [str; 7] = [
+    "whitelist ", "greylist ", "blacklist ", "greylist-max-o ", "greylist-max-p ", "greylist-max-q ",
+    "greylist-max-r ",
+]
+const NO_RESTRICTION: u32 = 7
+
+/// These two have a bit each.
+const CORE_PLATFORM_API: u32 = 8
+const TEST_API: u32 = 16
+
+priv fn push_flags(mut out: std.bytes.Bytes, access: u32, names: [(u32, str)]) {
+    for (bit, name) in names { if access & bit != 0 { out.push_str(name) } }
+}
+
+/// Where the restrictions of the members of a class lie, one after the other as they are declared.
+/// [ABSENT] if there are none.
+priv fn File.restrictions(file: File, class: u64, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    let part = file.part(HIDDEN_API_PART, 1, mut effort)?
+    if part.at == ABSENT { return ABSENT }
+    let offset = u32_at(file.data, part.at + 4 + class * 4)?.to_u64()
+    if offset == ABSENT { ABSENT } else { part.at + offset }
+}
+
+/// Reads the restriction of the next member.
+priv fn File.next_restriction(file: File, mut at: u64) -> u32 fails { biopsy.Failure } {
+    if at == ABSENT { return NO_RESTRICTION }
+    let c = file.cursor(at)?
+    let value = c.uleb()?
+    at = c.at
+    value
+}
+
+priv fn push_restrictions(mut out: std.bytes.Bytes, value: u32) fails { biopsy.Failure } {
+    if value == NO_RESTRICTION { return }
+    if value & 7 == NO_RESTRICTION { fail damaged("a member has an unknown restriction") }
+    out.push_str(RESTRICTIONS[value & 7])
+    if value & CORE_PLATFORM_API != 0 { out.push_str("core-platform-api ") }
+    if value & TEST_API != 0 { out.push_str("test-api ") }
+}
+
+/// The members of a class that are written so far, by their name and types. They are pieces of the
+/// text itself.
+struct Written {
+    index: HashIndex
+    spans: Vec<(u64, u64)>
+}
+
+priv fn Written.new() -> Written { Written { index: HashIndex.new(), spans: [] } }
+
+/// Adds the member whose name and types are the end of `text` from `start` on. Says if it is new.
+priv fn Written.add(mut written: Written, text: std.bytes.Bytes, hash: u64, start: u64) -> bool {
+    if written.has(text, start, hash) { return false }
+    written.index.add(hash)
+    written.spans.push((start, text.len()))
+    true
+}
+
+/// Tells where the last member lies now that its text has moved.
+priv fn Written.move_last(mut written: Written, start: u64, end: u64) {
+    written.spans[written.spans.len() - 1] = (start, end)
+}
+
+/// Says if there is an equal member.
+priv fn Written.has(written: Written, text: std.bytes.Bytes, start: u64, hash: u64) -> bool {
+    let member = text.view_range(start, text.len())
+    let found = written.index.find(hash) { i =>
+        let (at, end) = written.spans[i]
+        std.slice.eq(text.view_range(at, end), member)
+    }
+    found != NONE
+}
+
+/// A member with what the class says about it elsewhere.
+@derive(Copy)
+struct MemberParts {
+    member: Member
+    restriction: u32
+    /// Where its annotations lie, and those of the parameters of a method.
+    annotations: u64
+    parameter_sets: u64
+}
+
+/// The members of a class, read one after the other.
+@derive(Copy)
+struct MemberReader {
+    at: u64
+    restrictions_at: u64
+    /// Those of the members of one kind.
+    left: u64
+    previous: u64
+    annotations: MemberAnnotations
+    parameter_sets: MemberAnnotations
+}
+
+/// Begins with the members of the next kind.
+priv fn MemberReader.begin(
+    mut reader: MemberReader,
+    file: File,
+    class: ClassDef,
+    kind: Annotated,
+    count: u64,
+) fails { biopsy.Failure } {
+    reader.left = count
+    reader.previous = 0
+    reader.annotations = file.annotated_members(class, kind)?
+    if kind is .Method { reader.parameter_sets = file.annotated_members(class, .Parameters)? }
+}
+
+priv fn MemberReader.next(
+    mut reader: MemberReader,
+    file: File,
+    kind: Annotated,
+    mut effort: Effort,
+) -> Option<MemberParts> fails { biopsy.Failure } {
+    if reader.left == 0 { return .None }
+    effort.spend(1)?
+    reader.left -= 1
+    let c = file.cursor(reader.at)?
+    let member = if kind is .Method { c.method(reader.previous)? } else { c.field(reader.previous)? }
+    reader.at = c.at
+    reader.previous = member.index
+    let restriction = file.next_restriction(mut reader.restrictions_at)?
+    let annotations = reader.annotations.find(file, member.index, mut effort)?
+    let parameter_sets = reader.parameter_sets.find(file, member.index, mut effort)?
+    .Some(MemberParts { member, restriction, annotations, parameter_sets })
+}
+
+/// Reads how many members a class has and gets ready to read them.
+priv fn File.members(
+    file: File,
+    class: ClassDef,
+    number: u64,
+    mut effort: Effort,
+) -> (MemberCounts, MemberReader) fails { biopsy.Failure } {
+    let c = file.cursor(class.members_at)?
+    let counts = if class.members_at == ABSENT { MemberCounts {} } else { c.member_counts()? }
+    let reader = MemberReader {
+        at: c.at
+        restrictions_at: file.restrictions(number, mut effort)?
+        left: 0
+        previous: 0
+        annotations: MemberAnnotations {}
+        parameter_sets: MemberAnnotations {}
+    }
+    (counts, reader)
+}
+
+/// Writes a class as smali.
+fn Smali.add_class(mut smali: Smali, source: Source, number: u64) fails { biopsy.Failure } {
+    let class = source.file.class(number)?
+    let file = source.file
+    smali.add_class_head(source, class)?
+    let (counts, reader) = file.members(class, number, mut smali.effort)?
+    let set_fields = smali.fields_set_at_start(source, class, counts, reader)?
+    let nothing = Written.new()
+    // Without static fields nothing reads the values, not even to check them.
+    let values_at = if counts.static_fields == 0 { ABSENT } else { class.values_at }
+    let values = file.static_values(ClassDef { values_at, ..class })?
+    let static_fields = Written.new()
+    reader.begin(file, class, .Field, counts.static_fields)?
+    smali.add_fields(source, class, "static", mut reader, mut static_fields, nothing, mut values, set_fields)?
+    let instance_fields = Written.new()
+    reader.begin(file, class, .Field, counts.instance_fields)?
+    values.left = 0
+    smali.add_fields(source, class, "instance", mut reader, mut instance_fields, static_fields, mut values, [])?
+    let direct_methods = Written.new()
+    reader.begin(file, class, .Method, counts.direct_methods)?
+    smali.add_methods(source, class, "direct", mut reader, mut direct_methods, nothing)?
+    let virtual_methods = Written.new()
+    reader.begin(file, class, .Method, counts.virtual_methods)?
+    smali.add_methods(source, class, "virtual", mut reader, mut virtual_methods, direct_methods)?
+}
+
+/// Writes the method of a class whose descriptor is `wanted`. Says if there is one.
+fn Smali.add_one_method(
+    mut smali: Smali,
+    source: Source,
+    number: u64,
+    wanted: [u8],
+) -> bool fails { biopsy.Failure } {
+    let class = source.file.class(number)?
+    let file = source.file
+    let (counts, reader) = file.members(class, number, mut smali.effort)?
+    // Their restrictions come before those of the methods.
+    for count in [counts.static_fields, counts.instance_fields] {
+        reader.begin(file, class, .Field, count)?
+        while reader.next(file, .Field, mut smali.effort)? is .Some(_) { }
+    }
+    for count in [counts.direct_methods, counts.virtual_methods] {
+        reader.begin(file, class, .Method, count)?
+        while reader.next(file, .Method, mut smali.effort)? is .Some(parts) {
+            let method = file.method(parts.member.index)?
+            smali.push_raw_type(source, class.class)?
+            smali.out.push_str("->")
+            smali.push_raw_method_name(source, class.class, method)?
+            smali.push_raw_proto(source, method.proto)?
+            let is_wanted = std.slice.eq(smali.out, wanted)
+            smali.take_back(0)
+            if is_wanted {
+                let _ = smali.push_method_head(source, class, parts)?
+                smali.add_method_body(source, class, parts)?
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Says for each field of the file if the static constructor of a class sets it. Empty without one.
+priv fn Smali.fields_set_at_start(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    counts: MemberCounts,
+    start: MemberReader,
+) -> Vec<bool> fails { biopsy.Failure } {
+    let reader = start
+    let file = source.file
+    let found: Vec<bool> = []
+    reader.begin(file, class, .Field, counts.static_fields + counts.instance_fields)?
+    // The numbers of the fields begin anew in between, which does not matter here.
+    while reader.next(file, .Field, mut smali.effort)? is .Some(_) { }
+    reader.begin(file, class, .Method, counts.direct_methods)?
+    while reader.next(file, .Method, mut smali.effort)? is .Some(parts) {
+        if parts.member.code_at == ABSENT { continue }
+        let name = file.string(file.method(parts.member.index)?.name, mut smali.effort)?
+        if !std.slice.eq(name, b"<clinit>") { continue }
+        if found.len() == 0 { found = Vec.filled(file.fields.count, false) }
+        let code = file.code(parts.member.code_at)?
+        let at: u64 = 0
+        while at < code.units() {
+            let instruction = code.instruction(at, smali.opcodes)?
+            smali.effort.spend(1)?
+            if instruction.opcode >= SPUT && instruction.opcode <= LAST_SPUT {
+                let field = code.unit(at + 1).to_u64()
+                if field < file.fields.count && file.field(field)?.class == class.class { found[field] = true }
+            }
+            at += instruction.units
+        }
+    }
+    found
+}
+
+priv fn Smali.add_class_head(mut smali: Smali, source: Source, class: ClassDef) fails { biopsy.Failure } {
+    smali.out.push_str(".class ")
+    push_flags(mut smali.out, class.access, CLASS_FLAGS)
+    smali.push_type(source, class.class)?
+    smali.end()?
+    if class.superclass != NO_INDEX {
+        smali.out.push_str(".super ")
+        smali.push_type(source, class.superclass)?
+        smali.end()?
+    }
+    if class.source_file != NO_INDEX {
+        smali.out.push_str(".source ")
+        smali.push_string(source, class.source_file)?
+        smali.end()?
+    }
+    let interfaces: u64 = if class.interfaces_at == ABSENT { 0 } else { u32_at(source.file.data, class.interfaces_at)?.to_u64() }
+    if interfaces > 0 { smali.out.push_str("\n# interfaces\n") }
+    for i in 0..interfaces {
+        smali.out.push_str(".implements ")
+        smali.push_type(source, u16_at(source.file.data, class.interfaces_at + 4 + i * 2)?.to_u64())?
+        smali.end()?
+    }
+    if class.annotations_at == ABSENT { return }
+    let set = u32_at(source.file.data, class.annotations_at)?.to_u64()
+    if source.file.annotation_count(set)? > 0 {
+        smali.out.push_str("\n\n# annotations\n")
+        smali.add_annotations(source, set)?
+    }
+}
+
+priv fn Smali.add_fields(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    kind: str,
+    mut reader: MemberReader,
+    mut written: Written,
+    others: Written,
+    mut values: StaticValues,
+    set_fields: [bool],
+) fails { biopsy.Failure } {
+    if reader.left > 0 { smali.out.push_str("\n\n# $kind fields") }
+    while reader.next(source.file, .Field, mut smali.effort)? is .Some(parts) {
+        smali.end()?
+        let start = smali.out.len()
+        let value: Option<u64> = .None
+        if values.left > 0 {
+            value = .Some(values.cursor.at)
+            let _ = values.next_size(mut smali.effort)?
+        }
+        // The static constructor may set a constant too. Its value here is not the last one then.
+        let is_constant = parts.member.access & (ACC_STATIC | ACC_FINAL) == ACC_STATIC | ACC_FINAL
+        let shown = value
+        let is_set = parts.member.index < set_fields.len() && set_fields[parts.member.index]
+        if is_constant && value is .Some(at) && is_set {
+            if is_default_value(source.file.cursor(at)?)? {
+                shown = .None
+            } else {
+                smali.out.push_str("# The value of this static final field might be set in the static constructor\n")
+            }
+        }
+        let name_at = smali.push_field_head(source, class, parts)?
+        let hash = source.proguard.key.hash13(smali.out.view_range(name_at, smali.out.len()))
+        let is_repeated = !written.add(smali.out, hash, name_at)
+        if is_repeated {
+            smali.take_back(start)
+            smali.out.push_str("# duplicate field ignored\n")
+            smali.margin.push_str("# ")
+            let _ = smali.push_field_head(source, class, parts)?
+            shown = value
+        } else if others.has(smali.out, name_at, hash) {
+            smali.take_back(start)
+            smali.out.push_str("# There is both a static and instance field with this signature.\n")
+            smali.out.push_str("# You will need to rename one of these fields, including all references.\n")
+            let at = smali.push_field_head(source, class, parts)?
+            written.move_last(at, smali.out.len())
+        }
+        if shown is .Some(at) {
+            let c = source.file.cursor(at)?
+            smali.out.push_str(" = ")
+            smali.push_value(source, mut c, 0)?
+        }
+        smali.end()?
+        if source.file.annotation_count(parts.annotations)? > 0 {
+            smali.indent()
+            smali.add_annotations(source, parts.annotations)?
+            smali.outdent()
+            smali.line(".end field")?
+        }
+        if is_repeated { smali.margin.clear() }
+    }
+}
+
+/// Appends the start of a declaration up to the type. Returns where the name begins.
+priv fn Smali.push_field_head(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    parts: MemberParts,
+) -> u64 fails { biopsy.Failure } {
+    let field = source.file.field(parts.member.index)?
+    smali.start()
+    smali.out.push_str(".field ")
+    push_flags(mut smali.out, parts.member.access, FIELD_FLAGS)
+    push_restrictions(mut smali.out, parts.restriction)?
+    let name_at = smali.out.len()
+    smali.push_field_name(source, class.class, field)?
+    smali.out.push_byte(':')
+    smali.push_type(source, field.value_type)?
+    name_at
+}
+
+priv fn Smali.add_methods(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    kind: str,
+    mut reader: MemberReader,
+    mut written: Written,
+    others: Written,
+) fails { biopsy.Failure } {
+    if reader.left > 0 { smali.out.push_str("\n\n# $kind methods") }
+    while reader.next(source.file, .Method, mut smali.effort)? is .Some(parts) {
+        smali.end()?
+        let start = smali.out.len()
+        let name_at = smali.push_method_head(source, class, parts)?
+        let hash = source.proguard.key.hash13(smali.out.view_range(name_at, smali.out.len()))
+        let is_repeated = !written.add(smali.out, hash, name_at)
+        if is_repeated {
+            smali.take_back(start)
+            smali.out.push_str("# duplicate method ignored\n")
+            smali.margin.push_str("# ")
+            let _ = smali.push_method_head(source, class, parts)?
+        } else if others.has(smali.out, name_at, hash) {
+            smali.take_back(start)
+            smali.out.push_str("# There is both a direct and virtual method with this signature.\n")
+            smali.out.push_str("# You will need to rename one of these methods, including all references.\n")
+            let at = smali.push_method_head(source, class, parts)?
+            written.move_last(at, smali.out.len())
+        }
+        smali.add_method_body(source, class, parts)?
+        if is_repeated { smali.margin.clear() }
+    }
+}
+
+/// Appends the start of a declaration up to the type of the result. Returns where the name begins.
+/// The reference writes the name and that type without a check if the method has no code.
+priv fn Smali.push_method_head(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    parts: MemberParts,
+) -> u64 fails { biopsy.Failure } {
+    let method = source.file.method(parts.member.index)?
+    smali.start()
+    smali.out.push_str(".method ")
+    push_flags(mut smali.out, parts.member.access, METHOD_FLAGS)
+    push_restrictions(mut smali.out, parts.restriction)?
+    let name_at = smali.out.len()
+    let proto = source.file.proto(method.proto)?
+    if parts.member.code_at == ABSENT {
+        smali.push_raw_method_name(source, class.class, method)?
+        smali.push_parameters(source, proto)?
+        smali.push_raw_type(source, proto.return_type)?
+    } else {
+        smali.push_method_name(source, class.class, method)?
+        smali.push_parameters(source, proto)?
+        smali.push_type(source, proto.return_type)?
+    }
+    name_at
+}
+
+/// Writes a method from the end of its first line on.
+priv fn Smali.add_method_body(
+    mut smali: Smali,
+    source: Source,
+    class: ClassDef,
+    parts: MemberParts,
+) fails { biopsy.Failure } {
+    let file = source.file
+    let proto = file.proto(file.method(parts.member.index)?.proto)?
+    let is_static = parts.member.access & ACC_STATIC != 0
+    smali.end()?
+    smali.indent()
+    if parts.member.code_at == ABSENT {
+        smali.add_parameters(source, proto, is_static, parts.parameter_sets, file.no_debug_info()?)?
+        smali.add_annotations(source, parts.annotations)?
+    } else {
+        let code = file.code(parts.member.code_at)?
+        let info = file.debug_info(code)?
+        smali.start()
+        smali.out.push_str(".registers ")
+        smali.out.push_u64(code.registers)
+        smali.end()?
+        smali.add_parameters(source, proto, is_static, parts.parameter_sets, info)?
+        smali.add_annotations(source, parts.annotations)?
+        smali.end()?
+        let parameters = Parameters { class: class.class, proto, is_static, sets: parts.parameter_sets }
+        smali.add_code(source, code, parameters, info)?
+    }
+    smali.outdent()
+    smali.line(".end method")?
+}
+
+/// Adds a line for each parameter that has a name or annotations.
+priv fn Smali.add_parameters(
+    mut smali: Smali,
+    source: Source,
+    proto: Proto,
+    is_static: bool,
+    sets: u64,
+    info: DebugInfo,
+) fails { biopsy.Failure } {
+    let names = info
+    let register: u64 = if is_static { 0 } else { 1 }
+    let count = proto.parameters.len() / 2
+    for i in 0..count {
+        smali.effort.spend(1)?
+        let type = u16_at(proto.parameters, i * 2)?.to_u64()
+        let name = names.next_name()?
+        let set = source.file.parameter_annotations(sets, i)?
+        let annotations = source.file.annotation_count(set)?
+        if name.is_some() || annotations > 0 {
+            smali.start()
+            smali.out.push_str(".param p")
+            smali.out.push_u64(register)
+            if name is .Some(index) {
+                smali.out.push_str(", ")
+                smali.push_string(source, index.to_u64())?
+            }
+            smali.out.push_str("    # ")
+            smali.push_type(source, type)?
+            smali.end()?
+        }
+        if annotations > 0 {
+            smali.indent()
+            smali.add_annotations(source, set)?
+            smali.outdent()
+            smali.line(".end param")?
+        }
+        register += source.file.registers_of(type, mut smali.effort)?
+    }
+}

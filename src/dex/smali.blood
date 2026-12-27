@@ -1,0 +1,123 @@
+namespace biopsy.dex
+
+/// The class or method whose code is wanted.
+pub struct CodeRequest {
+    /// The name of the class as in Java source, from before ProGuard or R8 if that is known.
+    class: std.bytes.Bytes
+    /// The method with its class and types, such as `La/B;->run(I)V`. Without one it is the whole class.
+    method: Option<std.bytes.Bytes>
+}
+
+/// `method` has the form `run(I)V`.
+pub fn CodeRequest.new(class_name: str, method: Option<str>, proguard: Proguard) -> CodeRequest {
+    let descriptor = std.bytes.Bytes.new()
+    push_descriptor_of(mut descriptor, class_name)
+    let class = std.bytes.Bytes.new()
+    let _ = push_type_name(mut class, descriptor)
+    if proguard.mapping is .Some(mapping) { push_name_before(mut class, mapping, 0) }
+    let .Some(name) = method else { return CodeRequest { class, method: .None } }
+    descriptor.clear()
+    push_descriptor_of(mut descriptor, class)
+    descriptor.push_str("->")
+    descriptor.push_str(name)
+    CodeRequest { class, method: .Some(descriptor) }
+}
+
+/// The code of a class or method in this dex file as smali, if it has it. What it needs beyond its
+/// own effort comes from `reserve`.
+fn File.code_of(
+    file: File,
+    sharers: u64,
+    mut reserve: Reserve,
+    proguard: Proguard,
+    request: CodeRequest,
+) -> Option<std.bytes.Bytes> fails { biopsy.Failure } {
+    let source = Source { file, proguard }
+    let own_text = file.own_text(sharers)
+    let effort = Effort { left: file.own_effort(sharers) + reserve.effort }
+    let .Some(number) = source.find_class(request.class, mut effort)? else { return .None }
+    let code = source.class_code(number, request.method, own_text + reserve.text, mut effort)?
+    reserve.effort = std.num.min(reserve.effort, effort.left)
+    if code is .Some(text) { reserve.text -= std.num.max(text.len(), own_text) - own_text }
+    code
+}
+
+/// The code of a class, or of the one method that is wanted.
+fn Source.class_code(
+    source: Source,
+    number: u64,
+    method: Option<std.bytes.Bytes>,
+    longest: u64,
+    mut effort: Effort,
+) -> Option<std.bytes.Bytes> fails { biopsy.Failure } {
+    let smali = Smali {
+        out: std.bytes.Bytes.new()
+        margin: std.bytes.Bytes.new()
+        paid: 0
+        effort
+        longest
+        name: std.bytes.Bytes.new()
+        opcodes: Opcodes.new(version_of(source.file.data) ?? 0)
+        call_sites: source.file.part(CALL_SITE_PART, 4, mut effort)?
+        method_handles: source.file.part(METHOD_HANDLE_PART, 8, mut effort)?
+    }
+    let is_found = match method {
+        .Some(wanted) => smali.add_one_method(source, number, wanted)?,
+        .None => {
+            smali.add_class(source, number)?
+            true
+        }
+    }
+    effort = smali.effort
+    if is_found { .Some(smali.out) } else { .None }
+}
+
+/// The number of the first class with this name.
+fn Source.find_class(source: Source, wanted: [u8], mut effort: Effort) -> Option<u64> fails { biopsy.Failure } {
+    let name = std.bytes.Bytes.new()
+    for i in 0..source.file.classes.count {
+        effort.spend(1)?
+        name.clear()
+        let descriptor = source.file.type_descriptor(source.file.class(i)?.class, mut effort)?
+        if !push_type_name(mut name, descriptor) { continue }
+        if source.proguard.mapping is .Some(mapping) {
+            push_name_before(mut name, mapping, 0)
+            effort.spend(name.len())?
+        }
+        if std.slice.eq(name, wanted) { return .Some(i) }
+    }
+    .None
+}
+
+/// Writes the code from each dex file that has it, with an empty line behind it. Several files can
+/// hold the same class. Says if there was any.
+pub fn DexFiles.write_code(
+    found: DexFiles,
+    data: [u8],
+    proguard: Proguard,
+    request: CodeRequest,
+    mut out: std.io.StdoutWriter,
+) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let results = std.tasks.par_map_dynamic(found.files, 1) { dex =>
+        let nothing = Reserve {}
+        try found.read(dex, data, { file => file.code_of(dex.sharers, mut nothing, proguard, request)? })
+    }
+    let reserve = RESERVE
+    let is_found = false
+    let at: u64 = 0
+    for result in move results {
+        let dex = found.files[at]
+        at += 1
+        let code = match move result {
+            .Ok(text) => move text,
+            // The file may need the reserve, as in [DexFiles.list_all].
+            .Err(_) => found.read(dex, data, { file => file.code_of(dex.sharers, mut reserve, proguard, request)? })?,
+        }
+        if code is .Some(text) {
+            out.write_bytes(text)?
+            out.write_byte('\n')?
+            is_found = true
+        }
+    }
+    is_found
+}

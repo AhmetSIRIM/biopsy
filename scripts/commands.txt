@@ -19,6 +19,10 @@ dex references --files classes2.dex
 dex packages
 dex packages --defined-only
 dex packages --files classes.dex
+dex code --class androidx.core.graphics.drawable.IconCompat
+dex code --class androidx.versionedparcelable.ParcelImpl --method writeToParcel(Landroid/os/Parcel;I)V
+dex code --class androidx.versionedparcelable.ParcelImpl --method noSuchMethod()V
+dex code --class no.such.Class
 manifest print
 manifest application-id
 manifest version-name
@@ -42,3 +46,5 @@ dex packages --proguard-folder scripts/proguard
 dex packages --proguard-folder scripts/proguard --show-removed
 dex packages --proguard-mappings scripts/proguard/mapping.txt --defined-only --show-removed
 dex packages --proguard-seeds scripts/proguard/seeds.txt --proguard-usages scripts/proguard/usage.txt
+dex code --class androidx.core.graphics.drawable.IconCompat --proguard-mappings scripts/proguard/mapping.txt
+dex code --class androidx.versionedparcelable.ParcelImpl --proguard-folder scripts/proguard

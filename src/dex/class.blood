@@ -3,10 +3,17 @@ namespace biopsy.dex
 /// The offset where something would lie that a class does not have.
 const ABSENT: u64 = 0
 
+/// The number of an entry in a list that a class does not name.
+const NO_INDEX: u64 = 4294967295
+
 /// An entry of the list of classes. The offsets are [ABSENT] for parts the class does not have.
 @derive(Copy)
 pub struct ClassDef {
     pub class: u64
+    access: u32
+    /// These two are [NO_INDEX] if the class does not have them.
+    superclass: u64
+    source_file: u64
     pub interfaces_at: u64
     pub annotations_at: u64
     pub members_at: u64
@@ -37,6 +44,9 @@ pub fn File.class(file: File, index: u64) -> ClassDef fails { biopsy.Failure } {
     let at = file.classes.item(index)?
     ClassDef {
         class: u32_at(file.data, at)?.to_u64()
+        access: u32_at(file.data, at + 4)?
+        superclass: u32_at(file.data, at + 8)?.to_u64()
+        source_file: u32_at(file.data, at + 16)?.to_u64()
         interfaces_at: u32_at(file.data, at + 12)?.to_u64()
         annotations_at: u32_at(file.data, at + 20)?.to_u64()
         members_at: u32_at(file.data, at + 24)?.to_u64()

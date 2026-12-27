@@ -1,0 +1,139 @@
+namespace biopsy.dex
+
+/// How an instruction lays out its registers, its number or its target, called as in the
+/// documentation of the dex format: the count of units of 16 bits, the count of registers, and what
+/// comes with them.
+@derive(Copy, Eq)
+enum Form {
+    F10x
+    F12x
+    F11n
+    F11x
+    F10t
+    F20t
+    F22x
+    F21t
+    F21s
+    F21h
+    F21c
+    F23x
+    F22b
+    F22t
+    F22s
+    F22c
+    F22cs
+    F30t
+    F32x
+    F31i
+    F31t
+    F31c
+    F35c
+    F35ms
+    F3rc
+    F3rms
+    F45cc
+    F4rcc
+    F51l
+}
+
+/// The first version of the dex format with `invoke-custom` and `invoke-polymorphic`, and the first
+/// one with constants for method handles.
+const FIRST_WITH_CALL_SITES: u64 = 38
+const FIRST_WITH_HANDLE_CONSTANTS: u64 = 39
+
+/// The names of the instructions. An unknown one has none.
+const NAMES: [str; 256] = [
+    "nop", "move", "move/from16", "move/16", "move-wide", "move-wide/from16", "move-wide/16", "move-object",
+    "move-object/from16", "move-object/16", "move-result", "move-result-wide", "move-result-object",
+    "move-exception", "return-void", "return", "return-wide", "return-object", "const/4", "const/16",
+    "const", "const/high16", "const-wide/16", "const-wide/32", "const-wide", "const-wide/high16",
+    "const-string", "const-string/jumbo", "const-class", "monitor-enter", "monitor-exit", "check-cast",
+    "instance-of", "array-length", "new-instance", "new-array", "filled-new-array",
+    "filled-new-array/range", "fill-array-data", "throw", "goto", "goto/16", "goto/32", "packed-switch",
+    "sparse-switch", "cmpl-float", "cmpg-float", "cmpl-double", "cmpg-double", "cmp-long", "if-eq", "if-ne",
+    "if-lt", "if-ge", "if-gt", "if-le", "if-eqz", "if-nez", "if-ltz", "if-gez", "if-gtz", "if-lez", "", "",
+    "", "", "", "", "aget", "aget-wide", "aget-object", "aget-boolean", "aget-byte", "aget-char",
+    "aget-short", "aput", "aput-wide", "aput-object", "aput-boolean", "aput-byte", "aput-char",
+    "aput-short", "iget", "iget-wide", "iget-object", "iget-boolean", "iget-byte", "iget-char",
+    "iget-short", "iput", "iput-wide", "iput-object", "iput-boolean", "iput-byte", "iput-char",
+    "iput-short", "sget", "sget-wide", "sget-object", "sget-boolean", "sget-byte", "sget-char",
+    "sget-short", "sput", "sput-wide", "sput-object", "sput-boolean", "sput-byte", "sput-char",
+    "sput-short", "invoke-virtual", "invoke-super", "invoke-direct", "invoke-static", "invoke-interface",
+    "return-void-no-barrier", "invoke-virtual/range", "invoke-super/range", "invoke-direct/range",
+    "invoke-static/range", "invoke-interface/range", "", "", "neg-int", "not-int", "neg-long", "not-long",
+    "neg-float", "neg-double", "int-to-long", "int-to-float", "int-to-double", "long-to-int",
+    "long-to-float", "long-to-double", "float-to-int", "float-to-long", "float-to-double", "double-to-int",
+    "double-to-long", "double-to-float", "int-to-byte", "int-to-char", "int-to-short", "add-int", "sub-int",
+    "mul-int", "div-int", "rem-int", "and-int", "or-int", "xor-int", "shl-int", "shr-int", "ushr-int",
+    "add-long", "sub-long", "mul-long", "div-long", "rem-long", "and-long", "or-long", "xor-long",
+    "shl-long", "shr-long", "ushr-long", "add-float", "sub-float", "mul-float", "div-float", "rem-float",
+    "add-double", "sub-double", "mul-double", "div-double", "rem-double", "add-int/2addr", "sub-int/2addr",
+    "mul-int/2addr", "div-int/2addr", "rem-int/2addr", "and-int/2addr", "or-int/2addr", "xor-int/2addr",
+    "shl-int/2addr", "shr-int/2addr", "ushr-int/2addr", "add-long/2addr", "sub-long/2addr",
+    "mul-long/2addr", "div-long/2addr", "rem-long/2addr", "and-long/2addr", "or-long/2addr",
+    "xor-long/2addr", "shl-long/2addr", "shr-long/2addr", "ushr-long/2addr", "add-float/2addr",
+    "sub-float/2addr", "mul-float/2addr", "div-float/2addr", "rem-float/2addr", "add-double/2addr",
+    "sub-double/2addr", "mul-double/2addr", "div-double/2addr", "rem-double/2addr", "add-int/lit16",
+    "rsub-int", "mul-int/lit16", "div-int/lit16", "rem-int/lit16", "and-int/lit16", "or-int/lit16",
+    "xor-int/lit16", "add-int/lit8", "rsub-int/lit8", "mul-int/lit8", "div-int/lit8", "rem-int/lit8",
+    "and-int/lit8", "or-int/lit8", "xor-int/lit8", "shl-int/lit8", "shr-int/lit8", "ushr-int/lit8",
+    "iget-quick", "iget-wide-quick", "iget-object-quick", "iput-quick", "iput-wide-quick",
+    "iput-object-quick", "invoke-virtual-quick", "invoke-virtual-quick/range", "iput-boolean-quick",
+    "iput-byte-quick", "iput-char-quick", "iput-short-quick", "iget-boolean-quick", "iget-byte-quick",
+    "iget-char-quick", "iget-short-quick", "", "", "", "", "", "", "", "invoke-polymorphic",
+    "invoke-polymorphic/range", "invoke-custom", "invoke-custom/range", "const-method-handle",
+    "const-method-type",
+]
+
+/// The instructions that follow each other with one form, and the last of them. An unknown one takes
+/// one unit.
+const FORMS: [(u8, Form); 64] = [
+    (0x00, .F10x), (0x01, .F12x), (0x02, .F22x), (0x03, .F32x), (0x04, .F12x), (0x05, .F22x), (0x06, .F32x),
+    (0x07, .F12x), (0x08, .F22x), (0x09, .F32x), (0x0d, .F11x), (0x0e, .F10x), (0x11, .F11x), (0x12, .F11n),
+    (0x13, .F21s), (0x14, .F31i), (0x15, .F21h), (0x16, .F21s), (0x17, .F31i), (0x18, .F51l), (0x19, .F21h),
+    (0x1a, .F21c), (0x1b, .F31c), (0x1c, .F21c), (0x1e, .F11x), (0x1f, .F21c), (0x20, .F22c), (0x21, .F12x),
+    (0x22, .F21c), (0x23, .F22c), (0x24, .F35c), (0x25, .F3rc), (0x26, .F31t), (0x27, .F11x), (0x28, .F10t),
+    (0x29, .F20t), (0x2a, .F30t), (0x2c, .F31t), (0x31, .F23x), (0x37, .F22t), (0x3d, .F21t), (0x43, .F10x),
+    (0x51, .F23x), (0x5f, .F22c), (0x6d, .F21c), (0x72, .F35c), (0x73, .F10x), (0x78, .F3rc), (0x7a, .F10x),
+    (0x8f, .F12x), (0xaf, .F23x), (0xcf, .F12x), (0xd7, .F22s), (0xe2, .F22b), (0xe8, .F22cs),
+    (0xe9, .F35ms), (0xea, .F3rms), (0xf2, .F22cs), (0xf9, .F10x), (0xfa, .F45cc), (0xfb, .F4rcc),
+    (0xfc, .F35c), (0xfd, .F3rc), (0xff, .F21c),
+]
+
+/// The instructions that a version of the dex format knows.
+struct Opcodes {
+    forms: Vec<Form>
+    version: u64
+}
+
+fn Opcodes.new(version: u64) -> Opcodes {
+    let forms: Vec<Form> = Vec.with_capacity(NAMES.len())
+    for (last, form) in FORMS { while forms.len() <= last.to_u64() { forms.push(form) } }
+    Opcodes { forms, version }
+}
+
+@inline
+fn Opcodes.form(opcodes: Opcodes, opcode: u8) -> Form {
+    if opcode >= 0xfa && !opcodes.knows(opcode) { .F10x } else { opcodes.forms[opcode] }
+}
+
+fn Opcodes.knows(opcodes: Opcodes, opcode: u8) -> bool {
+    if opcode >= 0xfe { return opcodes.version >= FIRST_WITH_HANDLE_CONSTANTS }
+    if opcode >= 0xfa { return opcodes.version >= FIRST_WITH_CALL_SITES }
+    NAMES[opcode].len() > 0
+}
+
+/// Units of 16 bits that an instruction takes.
+@inline
+fn Form.units(form: Form) -> u64 {
+    match form {
+        .F10x | .F12x | .F11n | .F11x | .F10t => 1,
+        .F20t | .F22x | .F21t | .F21s | .F21h | .F21c | .F23x | .F22b | .F22t | .F22s | .F22c | .F22cs => 2,
+        .F30t | .F32x | .F31i | .F31t | .F31c | .F35c | .F35ms | .F3rc | .F3rms => 3,
+        .F45cc | .F4rcc => 4,
+        .F51l => 5,
+    }
+}
+
+/// Says if only the tools of a device write the instruction, when they optimize an app.
+fn is_odex(opcode: u8) -> bool { opcode == 0x73 || (opcode >= 0xe3 && opcode <= 0xf2) }

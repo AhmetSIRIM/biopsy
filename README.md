@@ -47,7 +47,7 @@ blood build biopsy.main -o biopsy
 ## Commands
 
 `biopsy --help` lists the commands with their options. These commands of apkanalyzer are not there
-yet: `apk features`, `apk compare`, `dex code` and `dex reference-tree`.
+yet: `apk features`, `apk compare` and `dex reference-tree`.
 
 `apk diff` puts classes with very short names into one row, because R8 names them anew in every build.
 Give it the mapping files to see the real packages:
@@ -126,6 +126,11 @@ Different on purpose:
   damage behind it goes unnoticed.
 - `dex packages` refuses types with impossible names, very long names and very many packages inside
   each other.
+- `dex code` writes numbers with a point as Java does since version 19, for example `1.0E11f`. If
+  apkanalyzer runs on an older Java, some of them get more digits there, such as `9.9999998E10f`.
+- `dex code` refuses names with a line break in them, types with impossible names, and methods with
+  more than a million labels, lines and variables. Some damaged classes and methods are still written
+  that apkanalyzer refuses. If a class declares a member twice, both are shown, also with a mapping file.
 - The `dex` commands stop with an error, maybe after a part of the output, once they have done far
   more work than real dex files of that size need. A small file could otherwise take endless time,
   memory and output.

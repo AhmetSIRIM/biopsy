@@ -1,0 +1,103 @@
+namespace biopsy.java
+
+/// A number written as `1.5E3`: its digits without zeros at the end, and the exponent behind them.
+/// The point stands behind the first digit.
+struct Scientific {
+    digits: Vec<u8>
+    exponent: i64
+}
+
+/// Appends a number as Java's `Double.toString` writes it since Java 19: with as few digits as tell
+/// it apart from every other `double`.
+pub fn push_double(mut out: std.bytes.Bytes, number: f64) {
+    if push_special(mut out, number) { return }
+    let text = ""
+    text.push_f64_shortest(number.abs())
+    let shortest = read_scientific(text)
+    if shortest.digits.len() == 1 {
+        text = ""
+        text.push_f64_sci(number.abs(), 1)
+        shortest = read_scientific(text)
+    }
+    push_scientific(mut out, shortest)
+}
+
+/// The same for Java's `Float.toString`.
+pub fn push_float(mut out: std.bytes.Bytes, number: f32) {
+    if push_special(mut out, number.to_f64()) { return }
+    let text = ""
+    text.push_f32_shortest(number.abs())
+    let shortest = read_scientific(text)
+    // Java prints two digits at least, and takes the nearest ones.
+    if shortest.digits.len() == 1 {
+        text = ""
+        text.push_f32_sci(number.abs(), 1)
+        shortest = read_scientific(text)
+    }
+    push_scientific(mut out, shortest)
+}
+
+/// Appends the sign, and the whole number if it has no digits of its own. Says if it did.
+priv fn push_special(mut out: std.bytes.Bytes, number: f64) -> bool {
+    if number.is_nan() {
+        out.push_str("NaN")
+        return true
+    }
+    if std.f64.to_bits(number) >> 63 == 1 { out.push_byte('-') }
+    if number.is_infinite() {
+        out.push_str("Infinity")
+        return true
+    }
+    if number == 0.0 { out.push_str("0.0") }
+    number == 0.0
+}
+
+/// Reads a number above zero, such as `0.002` or `1.5e-10`.
+fn read_scientific(text: [u8]) -> Scientific {
+    let digits: Vec<u8> = []
+    let exponent: i64 = 0
+    let seen_point = false
+    let zeros: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && text[i] != 'e' {
+        if text[i] == '.' {
+            seen_point = true
+        } else {
+            if text[i] != '0' || digits.len() > 0 { digits.push(text[i]) } else if seen_point { zeros += 1 }
+            if !seen_point && digits.len() > 1 { exponent += 1 }
+        }
+        i += 1
+    }
+    // The first digit stands behind the point and `zeros` more of them.
+    if zeros > 0 || text[0] == '0' { exponent = -1 - zeros.to_i64() }
+    if i < text.len() {
+        let is_negative = text[i + 1] == '-'
+        let value: i64 = 0
+        for digit in text[i + 1..] { if digit >= '0' && digit <= '9' { value = value * 10 + (digit - '0').to_i64() } }
+        exponent += if is_negative { -value } else { value }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    Scientific { digits, exponent }
+}
+
+priv fn push_scientific(mut out: std.bytes.Bytes, number: Scientific) {
+    let digits: [u8] = number.digits
+    if number.exponent < -3 || number.exponent >= 7 {
+        out.push_byte(digits[0])
+        out.push_byte('.')
+        if digits.len() > 1 { out.push_bytes(digits[1..]) } else { out.push_byte('0') }
+        out.push_byte('E')
+        out.push_i64(number.exponent)
+        return
+    }
+    if number.exponent < 0 {
+        out.push_str("0.")
+        for _ in 0..(-1 - number.exponent).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+        return
+    }
+    let whole = number.exponent.to_u64() + 1
+    for i in 0..whole { out.push_byte(if i < digits.len() { digits[i] } else { '0' }) }
+    out.push_byte('.')
+    if digits.len() > whole { out.push_bytes(digits[whole..]) } else { out.push_byte('0') }
+}

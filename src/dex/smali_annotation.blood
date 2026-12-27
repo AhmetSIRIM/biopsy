@@ -1,0 +1,71 @@
+namespace biopsy.dex
+
+const VISIBILITIES: [str; 3] = ["build", "runtime", "system"]
+
+/// Where the set of annotations of a parameter lies, [ABSENT] if it has none.
+fn File.parameter_annotations(file: File, sets: u64, parameter: u64) -> u64 fails { biopsy.Failure } {
+    if sets == ABSENT || parameter >= u32_at(file.data, sets)?.to_u64() { return ABSENT }
+    u32_at(file.data, sets + 4 + parameter * 4)?.to_u64()
+}
+
+/// Adds the annotations of a set with an empty line between them.
+fn Smali.add_annotations(mut smali: Smali, source: Source, set: u64) fails { biopsy.Failure } {
+    for i in 0..source.file.annotation_count(set)? {
+        if i > 0 { smali.end()? }
+        let c = source.file.cursor(u32_at(source.file.data, set + 4 + i * 4)?.to_u64())?
+        let visibility = c.byte()?
+        if visibility.to_u64() >= VISIBILITIES.len() { fail damaged("an annotation has an unknown visibility") }
+        smali.start()
+        smali.out.push_str(".annotation ")
+        smali.out.push_str(VISIBILITIES[visibility])
+        smali.out.push_byte(' ')
+        smali.push_raw_type(source, c.uleb()?.to_u64())?
+        smali.end()?
+        smali.add_elements(source, mut c, 0)?
+        smali.line(".end annotation")?
+    }
+}
+
+/// Where the parts of the generic type of a parameter lie, as an annotation holds them: a list of
+/// strings with its count. [ABSENT] if there is none.
+fn File.signature_parts(file: File, set: u64, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    for i in 0..file.annotation_count(set)? {
+        let c = file.cursor(u32_at(file.data, set + 4 + i * 4)?.to_u64() + 1)?
+        let type = file.type_descriptor(c.uleb()?.to_u64(), mut effort)?
+        effort.spend(1)?
+        if !std.slice.eq(type, b"Ldalvik/annotation/Signature;") { continue }
+        for _ in 0..c.uleb()?.to_u64() {
+            let name = file.string(c.uleb()?.to_u64(), mut effort)?
+            if std.slice.eq(name, b"value") { return file.string_array(c, mut effort)? }
+            skip_value(mut c, mut effort, 0)?
+        }
+        return ABSENT
+    }
+    ABSENT
+}
+
+/// Where the count of an array lies if it holds only strings, or else [ABSENT].
+priv fn File.string_array(file: File, at: Cursor, mut effort: Effort) -> u64 fails { biopsy.Failure } {
+    let c = at
+    if c.value_head()?.kind != VALUE_ARRAY { return ABSENT }
+    let found = c.at
+    for _ in 0..c.uleb()?.to_u64() {
+        effort.spend(1)?
+        let head = c.value_head()?
+        if head.kind != VALUE_STRING { return ABSENT }
+        let _ = c.number(head)?
+    }
+    found
+}
+
+/// Appends the generic type that [File.signature_parts] found, with quotes.
+fn Smali.push_signature(mut smali: Smali, source: Source, parts: u64) fails { biopsy.Failure } {
+    let c = source.file.cursor(parts)?
+    smali.out.push_byte('"')
+    for _ in 0..c.uleb()?.to_u64() {
+        smali.effort.spend(1)?
+        let head = c.value_head()?
+        smali.push_string_content(source, c.number(head)?)?
+    }
+    smali.out.push_byte('"')
+}

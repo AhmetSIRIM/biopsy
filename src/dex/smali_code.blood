@@ -1,0 +1,475 @@
+namespace biopsy.dex
+
+const FILL_ARRAY_DATA: u8 = 0x26
+const PACKED_SWITCH: u8 = 0x2b
+const SPARSE_SWITCH: u8 = 0x2c
+
+/// Something that stands at an address of the code, sorted as it is written there. The labels come
+/// right before the instruction.
+const RANK_EDGE: u64 = 0
+const RANK_SOURCE: u64 = 1
+const RANK_LINE: u64 = 2
+const RANK_VARIABLE: u64 = 3
+const RANK_LABEL: u64 = 4
+const RANK_INSTRUCTION: u64 = 5
+const RANK_TRY_END: u64 = 6
+const RANK_CATCH: u64 = 7
+const RANK_NEXT: u64 = 8
+
+/// The kinds of labels in the order of their names.
+const LABELS: [str; 10] = [
+    ":array_", ":catch_", ":catchall_", ":cond_", ":goto_", ":pswitch_", ":pswitch_data_", ":sswitch_",
+    ":sswitch_data_", ":try_start_",
+]
+const LABEL_ARRAY: u64 = 0
+const LABEL_CATCH: u64 = 1
+const LABEL_CATCH_ALL: u64 = 2
+const LABEL_COND: u64 = 3
+const LABEL_GOTO: u64 = 4
+const LABEL_PACKED_CASE: u64 = 5
+const LABEL_PACKED_SWITCH: u64 = 6
+const LABEL_SPARSE_CASE: u64 = 7
+const LABEL_SPARSE_SWITCH: u64 = 8
+const LABEL_TRY_START: u64 = 9
+
+/// How many bits of a key hold the number of a mark.
+const MARK_BITS: u64 = 28
+
+/// How many marks and labels a method may have. They take far more memory than their bytes in the
+/// file. No method that a compiler makes from Java or Kotlin can have nearly as many, since its code
+/// there is limited to 65535 bytes.
+const MOST_MARKS: u64 = 1048576
+
+/// What stands at an address besides instructions and labels.
+@derive(Copy)
+enum Mark {
+    Debug(DebugEvent)
+    /// The end of a `try` block.
+    TryEnd(u32)
+    Catch(Handler)
+}
+
+@derive(Copy)
+struct Handler {
+    /// None catches everything.
+    type: Option<u32>
+    try_start: u32
+    address: u32
+}
+
+/// Where a switch finds its cases once each switch has some of its own.
+@derive(Copy)
+struct SwitchTarget {
+    address: u32
+    is_valid: bool
+}
+
+/// The cases of a switch that another one uses too. They are written once more behind the code.
+@derive(Copy)
+struct RepeatedCases {
+    /// Where they lie in the code.
+    at: u64
+    /// Where the copy begins.
+    address: u32
+    switch: u32
+}
+
+/// The code of a method and all that is written between its instructions.
+struct Body {
+    code: Code
+    /// The address of each instruction.
+    starts: Vec<u32>
+    /// This register is the first parameter.
+    first_parameter: i64
+    /// The address, the rank, and the number of a mark or the kind of a label.
+    keys: Vec<u64>
+    marks: Vec<Mark>
+    switches: Vec<SwitchTarget>
+    /// For each instruction the switch whose cases it is, or [NONE]. Empty without a switch.
+    users: Vec<u32>
+    repeated: Vec<RepeatedCases>
+}
+
+/// Sorts addresses with a sign.
+@inline
+priv fn mark_key(address: u32, rank: u64, rest: u64) -> u64 {
+    ((address ^ 0x80000000).to_u64() << 32) | (rank << MARK_BITS) | rest
+}
+
+@inline @overflow(wrap)
+fn target_of(address: u32, offset: u32) -> u32 { address + offset }
+
+priv fn Body.add_key(mut body: Body, address: u32, rank: u64, rest: u64) fails { biopsy.Failure } {
+    if body.keys.len() == MOST_MARKS { fail biopsy.Failure { message: "a method has too many labels, lines and variables" } }
+    body.keys.push(mark_key(address, rank, rest))
+}
+
+@inline
+priv fn Body.add_label(mut body: Body, address: u32, kind: u64) fails { biopsy.Failure } {
+    body.add_key(address, RANK_LABEL, kind)?
+}
+
+priv fn Body.add_mark(
+    mut body: Body,
+    address: u32,
+    rank: u64,
+    mark: Mark,
+    mut effort: Effort,
+) fails { biopsy.Failure } {
+    effort.spend(1)?
+    body.add_key(address, rank, body.marks.len())?
+    body.marks.push(mark)
+}
+
+/// Writes the code of a method with everything that belongs to it.
+fn Smali.add_code(
+    mut smali: Smali,
+    source: Source,
+    code: Code,
+    parameters: Parameters,
+    info: DebugInfo,
+) fails { biopsy.Failure } {
+    let parameter_registers: u64 = if parameters.is_static { 0 } else { 1 }
+    for i in 0..parameters.proto.parameters.len() / 2 {
+        let type = u16_at(parameters.proto.parameters, i * 2)?.to_u64()
+        parameter_registers += source.file.registers_of(type, mut smali.effort)?
+    }
+    let body = Body {
+        code
+        starts: []
+        first_parameter: code.registers.to_i64() - parameter_registers.to_i64()
+        keys: []
+        marks: []
+        switches: []
+        users: []
+        repeated: []
+    }
+    body.find_starts(smali.opcodes, mut smali.effort)?
+    body.add_targets(smali.opcodes, mut smali.effort)?
+    body.add_tries(source.file, code, mut smali.effort)?
+    if info.is_present {
+        let last = body.starts[body.starts.len() - 1]
+        let reader = source.file.debug_reader(info, code, parameters, last, mut smali.effort)?
+        while reader.next(mut smali.effort)? is .Some(event) {
+            let rank = match event { .Edge => RANK_EDGE, .Source(_) => RANK_SOURCE, .Line(_) => RANK_LINE, _ => RANK_VARIABLE }
+            body.add_mark(reader.address, rank, .Debug(event), mut smali.effort)?
+        }
+    }
+    body.keys.sort_u64()
+    smali.add_body(source, body)?
+}
+
+/// Finds where the instructions begin.
+priv fn Body.find_starts(mut body: Body, opcodes: Opcodes, mut effort: Effort) fails { biopsy.Failure } {
+    let at: u64 = 0
+    while at < body.code.units() {
+        effort.spend(1)?
+        body.starts.push(at.to_u32())
+        at += body.code.instruction(at, opcodes)?.units
+    }
+    if at == 0 { fail damaged("a method has no instructions") }
+}
+
+/// The number of the instruction with the data that lies at an address. An instruction that does
+/// nothing may stand before it.
+fn Body.find_payload(
+    body: Body,
+    address: u32,
+    payload: Payload,
+    opcodes: Opcodes,
+) -> Option<u64> fails { biopsy.Failure } {
+    let i = std.slice.partition_point(body.starts, { start => start < address })
+    if i == body.starts.len() || body.starts[i] != address { return .None }
+    let found = body.code.instruction(address.to_u64(), opcodes)?
+    if found.payload == payload { return .Some(i) }
+    if !found.is_nop || i + 1 == body.starts.len() { return .None }
+    let next = body.code.instruction(body.starts[i + 1].to_u64(), opcodes)?
+    if next.payload == payload { .Some(i + 1) } else { .None }
+}
+
+/// Adds the labels that instructions refer to.
+priv fn Body.add_targets(mut body: Body, opcodes: Opcodes, mut effort: Effort) fails { biopsy.Failure } {
+    let end = body.code.units().to_u32()
+    for i in 0..body.starts.len() {
+        let address = body.starts[i]
+        let at = address.to_u64()
+        let instruction = body.code.instruction(at, opcodes)?
+        match instruction.form {
+            .F10t | .F20t | .F30t => body.add_label(target_of(address, body.code.offset(at, instruction)), LABEL_GOTO)?,
+            .F21t | .F22t => body.add_label(target_of(address, body.code.offset(at, instruction)), LABEL_COND)?,
+            .F31t => {
+                let target = target_of(address, body.code.offset(at, instruction))
+                if instruction.opcode == FILL_ARRAY_DATA {
+                    body.add_label(target, LABEL_ARRAY)?
+                    continue
+                }
+                let is_packed = instruction.opcode == PACKED_SWITCH
+                let payload: Payload = if is_packed { .PackedSwitch } else { .SparseSwitch }
+                let found = body.find_payload(target, payload, opcodes)?
+                let is_valid = false
+                if found is .Some(cases) {
+                    if body.users.len() == 0 { body.users = Vec.filled(body.starts.len(), NONE) }
+                    let cases_at = body.starts[cases]
+                    is_valid = cases_at == target
+                    if body.users[cases] == NONE {
+                        body.users[cases] = address
+                    } else {
+                        let units = body.code.instruction(cases_at.to_u64(), opcodes)?.units
+                        effort.spend(units)?
+                        if units > (std.u32.MAX - end).to_u64() { fail damaged("the switches of a method are too large") }
+                        target = end
+                        is_valid = true
+                        body.repeated.push(RepeatedCases { at: cases_at.to_u64(), address: end, switch: address })
+                        end += units.to_u32()
+                    }
+                }
+                body.switches.push(SwitchTarget { address: target, is_valid })
+                body.add_label(target, if is_packed { LABEL_PACKED_SWITCH } else { LABEL_SPARSE_SWITCH })?
+            }
+            _ => (),
+        }
+    }
+    for i in 0..body.users.len() {
+        if body.users[i] != NONE { body.add_cases(body.starts[i].to_u64(), body.users[i], opcodes)? }
+    }
+    for i in 0..body.repeated.len() {
+        let cases = body.repeated[i]
+        body.add_cases(cases.at, cases.switch, opcodes)?
+    }
+}
+
+/// Adds the labels of the cases that lie at `at`.
+priv fn Body.add_cases(mut body: Body, at: u64, switch: u32, opcodes: Opcodes) fails { biopsy.Failure } {
+    let is_packed = body.code.instruction(at, opcodes)?.payload == .PackedSwitch
+    for i in 0..body.code.unit(at + 1).to_u64() {
+        let target = target_of(switch, body.code.case_offset(at, i, is_packed))
+        body.add_label(target, if is_packed { LABEL_PACKED_CASE } else { LABEL_SPARSE_CASE })?
+    }
+}
+
+/// How far away the target of an instruction lies, in two's complement.
+@inline
+fn Code.offset(code: Code, at: u64, instruction: Instruction) -> u32 {
+    match instruction.form {
+        .F10t => sign_extended(code.unit(at) >> 8, 8).to_u32(),
+        .F30t | .F31t => code.wide(at + 1),
+        _ => sign_extended(code.unit(at + 1), 16).to_u32(),
+    }
+}
+
+/// The offset of case `i` from the switch.
+fn Code.case_offset(code: Code, at: u64, i: u64, is_packed: bool) -> u32 {
+    if is_packed { code.wide(at + 4 + i * 2) } else { code.wide(at + 2 + (code.unit(at + 1).to_u64() + i) * 2) }
+}
+
+@inline
+fn sign_extended(value: u32, bits: i32) -> i32 { (value << (32 - bits).to_u32()).to_i32() >> (32 - bits) }
+
+/// Adds what belongs to the `try` blocks.
+priv fn Body.add_tries(
+    mut body: Body,
+    file: File,
+    code: Code,
+    mut effort: Effort,
+) fails { biopsy.Failure } {
+    let units = code.units()
+    let handlers_at = code.tries_at + code.try_count * 8
+    for i in 0..code.try_count {
+        let at = code.tries_at + i * 8
+        let start = u32_at(file.data, at)?
+        let end = start.to_u64() + u16_at(file.data, at + 4)?.to_u64()
+        if start >= units || end > units || end == 0 { fail damaged("a try block lies outside the code of its method") }
+        // The end of the block and its handlers are written behind the last instruction in it.
+        let last = body.starts[std.slice.partition_point(body.starts, { s => s < end }) - 1]
+        body.add_mark(last, RANK_TRY_END, .TryEnd(end.to_u32()), mut effort)?
+        body.add_label(start, LABEL_TRY_START)?
+        let c = file.cursor(handlers_at + u16_at(file.data, at + 6)?.to_u64())?
+        let count = c.sleb()?.to_i64()
+        for _ in 0..count.unsigned_abs() {
+            let type = c.uleb()?
+            body.add_handler(file, last, Handler { type: .Some(type), try_start: start, address: c.uleb()? }, mut effort)?
+        }
+        if count <= 0 {
+            body.add_handler(file, last, Handler { type: .None, try_start: start, address: c.uleb()? }, mut effort)?
+        }
+    }
+}
+
+priv fn Body.add_handler(
+    mut body: Body,
+    file: File,
+    last: u32,
+    handler: Handler,
+    mut effort: Effort,
+) fails { biopsy.Failure } {
+    if handler.address >= body.code.units() { fail damaged("an exception handler lies outside the code of its method") }
+    body.add_mark(last, RANK_CATCH, .Catch(handler), mut effort)?
+    body.add_label(handler.address, if handler.type.is_some() { LABEL_CATCH } else { LABEL_CATCH_ALL })?
+}
+
+/// Writes all instructions and marks in the order of their addresses.
+priv fn Smali.add_body(mut smali: Smali, source: Source, body: Body) fails { biopsy.Failure } {
+    let next: u64 = 0
+    let next_switch: u64 = 0
+    for i in 0..body.starts.len() {
+        let address = body.starts[i]
+        next = smali.add_marks(source, body, next, mark_key(address, RANK_INSTRUCTION, 0))?
+        let instruction = body.code.instruction(address.to_u64(), smali.opcodes)?
+        if instruction.payload == .Array {
+            smali.add_array_data(body.code, address.to_u64())?
+        } else if instruction.payload != .None {
+            let user = if body.users.len() > 0 { body.users[i] } else { NONE }
+            smali.add_cases(body.code, address.to_u64(), instruction.payload == .PackedSwitch, user)?
+        } else if instruction.opcode == PACKED_SWITCH || instruction.opcode == SPARSE_SWITCH {
+            smali.add_instruction(source, body, address, instruction, body.switches[next_switch])?
+            next_switch += 1
+        } else {
+            smali.add_instruction(source, body, address, instruction, SwitchTarget { address: 0, is_valid: false })?
+        }
+        next = smali.add_marks(source, body, next, mark_key(address, RANK_NEXT, 0))?
+        if i + 1 < body.starts.len() || body.repeated.len() > 0 { smali.end()? }
+    }
+    for i in 0..body.repeated.len() {
+        let cases = body.repeated[i]
+        next = smali.add_marks(source, body, next, mark_key(cases.address, RANK_INSTRUCTION, 0))?
+        let is_packed = body.code.instruction(cases.at, smali.opcodes)?.payload == .PackedSwitch
+        smali.add_cases(body.code, cases.at, is_packed, cases.switch)?
+        next = smali.add_marks(source, body, next, mark_key(cases.address, RANK_NEXT, 0))?
+        if i + 1 < body.repeated.len() { smali.end()? }
+    }
+    let _ = smali.add_marks(source, body, next, std.u64.MAX)?
+}
+
+/// Writes the marks from number `first` on whose keys lie below `limit`. Returns the number behind
+/// the last one.
+priv fn Smali.add_marks(
+    mut smali: Smali,
+    source: Source,
+    body: Body,
+    first: u64,
+    limit: u64,
+) -> u64 fails { biopsy.Failure } {
+    let next = first
+    // Blocks that end at one place share the label of the first one.
+    let try_end: Option<u32> = .None
+    let try_end_at: u64 = 0
+    while next < body.keys.len() && body.keys[next] < limit {
+        let key = body.keys[next]
+        next += 1
+        if (key >> MARK_BITS) & 15 == RANK_LABEL {
+            if next > 1 && body.keys[next - 2] == key { continue }
+            smali.start()
+            smali.push_label(LABELS[key & 15], (key >> 32).to_u32() ^ 0x80000000)
+            smali.end()?
+            continue
+        }
+        match body.marks[key & ((1u64 << MARK_BITS) - 1)] {
+            .Debug(event) => smali.add_debug_event(source, body, event)?,
+            .TryEnd(end) => {
+                if try_end.is_some() && try_end_at == key >> 32 { continue }
+                try_end = .Some(end)
+                try_end_at = key >> 32
+                smali.start()
+                smali.push_label(":try_end_", end)
+                smali.end()?
+            }
+            .Catch(handler) => {
+                smali.start()
+                smali.out.push_str(".catch")
+                if handler.type is .Some(type) {
+                    smali.out.push_byte(' ')
+                    smali.push_raw_type(source, type.to_u64())?
+                } else {
+                    smali.out.push_str("all")
+                }
+                smali.out.push_str(" {")
+                smali.push_label(":try_start_", handler.try_start)
+                smali.out.push_str(" .. ")
+                smali.push_label(":try_end_", try_end ?? 0)
+                smali.out.push_str("} ")
+                smali.push_label(if handler.type.is_some() { ":catch_" } else { ":catchall_" }, handler.address)
+                smali.end()?
+            }
+        }
+    }
+    next
+}
+
+/// Appends the name of a label. An address below zero takes 64 bits.
+fn Smali.push_label(mut smali: Smali, prefix: str, address: u32) {
+    smali.out.push_str(prefix)
+    smali.out.push_hex(address.to_i32().to_i64().to_u64(), 1, .Lower)
+}
+
+fn Smali.push_register(mut smali: Smali, body: Body, register: i64) {
+    let is_parameter = register >= body.first_parameter
+    smali.out.push_byte(if is_parameter { 'p' } else { 'v' })
+    smali.out.push_i64(if is_parameter { register - body.first_parameter } else { register })
+}
+
+priv fn Smali.add_debug_event(
+    mut smali: Smali,
+    source: Source,
+    body: Body,
+    event: DebugEvent,
+) fails { biopsy.Failure } {
+    smali.start()
+    match event {
+        .Edge => smali.out.push_str(".prologue"),
+        .Source(name) => {
+            smali.out.push_str(".source")
+            if name is .Some(index) {
+                smali.out.push_byte(' ')
+                smali.push_string(source, index.to_u64())?
+            }
+        }
+        .Line(line) => {
+            smali.out.push_str(".line ")
+            smali.out.push_u64(line.to_u64())
+        }
+        .Start(register, variable) => {
+            smali.out.push_str(".local ")
+            smali.push_register(body, register.to_i64())
+            smali.push_variable(source, ", ", variable)?
+        }
+        .End(register, variable) => {
+            smali.out.push_str(".end local ")
+            smali.push_register(body, register.to_i64())
+            smali.push_variable(source, "    # ", variable)?
+        }
+        .Restart(register, variable) => {
+            smali.out.push_str(".restart local ")
+            smali.push_register(body, register.to_i64())
+            smali.push_variable(source, "    # ", variable)?
+        }
+    }
+    smali.end()?
+}
+
+/// Appends what is known about a variable, with `before` in front, or nothing.
+priv fn Smali.push_variable(
+    mut smali: Smali,
+    source: Source,
+    before: str,
+    variable: Variable,
+) fails { biopsy.Failure } {
+    let has_signature = variable.signature.is_some() || variable.signature_parts != ABSENT
+    if variable.name.is_none() && variable.type.is_none() && !has_signature && !variable.is_this { return }
+    smali.out.push_str(before)
+    if variable.is_this {
+        smali.out.push_str("\"this\"")
+    } else if variable.name is .Some(name) {
+        smali.push_string(source, name.to_u64())?
+    } else {
+        smali.out.push_str("null")
+    }
+    smali.out.push_byte(':')
+    if variable.type is .Some(type) { smali.push_type(source, type.to_u64())? } else { smali.out.push_byte('V') }
+    if !has_signature { return }
+    smali.out.push_str(", ")
+    if variable.signature is .Some(signature) {
+        smali.push_string(source, signature.to_u64())?
+    } else {
+        smali.push_signature(source, variable.signature_parts.to_u64())?
+    }
+}

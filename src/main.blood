@@ -84,6 +84,7 @@ priv fn run(
         "dex list" => biopsy.commands.dex_list(data, input, mut out)?,
         "dex references" => biopsy.commands.dex_references(data, input, mut out)?,
         "dex packages" => biopsy.commands.dex_packages(data, input, mut out)?,
+        "dex code" => biopsy.commands.dex_code(data, input, mut out)?,
         _ => (),
     }
 }

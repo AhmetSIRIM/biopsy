@@ -1,0 +1,101 @@
+namespace biopsy.java
+
+const FLOAT_NAN: u32 = 0x7fc00000
+const FLOAT_MAX: u32 = 0x7f7fffff
+const FLOAT_PI: u32 = 0x40490fdb
+const FLOAT_E: u32 = 0x402df854
+const DOUBLE_NAN: u64 = 0x7ff8000000000000
+const DOUBLE_MAX: u64 = 0x7fefffffffffffff
+const DOUBLE_PI: u64 = 0x400921fb54442d18
+const DOUBLE_E: u64 = 0x4005bf0a8b145769
+
+/// Appends the `float` that `bits` most likely stand for, with a name if it has one. Appends nothing
+/// if they look like a whole number. Adds to `work` how much it took, see [DIGIT_WORK].
+pub fn push_likely_float(mut out: std.bytes.Bytes, before: str, bits: u32, mut work: u64) {
+    if !is_likely_float(bits, mut work) { return }
+    out.push_str(before)
+    let number = std.f32.from_bits(bits)
+    if number.is_nan() || number.is_infinite() {
+        out.push_str(if number.is_nan() { "Float.NaN" } else if number > 0.0 { "Float.POSITIVE_INFINITY" } else { "Float.NEGATIVE_INFINITY" })
+        return
+    }
+    match bits {
+        FLOAT_MAX => out.push_str("Float.MAX_VALUE"),
+        FLOAT_PI => out.push_str("(float)Math.PI"),
+        FLOAT_E => out.push_str("(float)Math.E"),
+        _ => {
+            push_float(mut out, number)
+            out.push_byte('f')
+        }
+    }
+}
+
+/// The same for a `double`.
+pub fn push_likely_double(mut out: std.bytes.Bytes, before: str, bits: u64, mut work: u64) {
+    if !is_likely_double(bits, mut work) { return }
+    out.push_str(before)
+    let number = std.f64.from_bits(bits)
+    if number.is_nan() || number.is_infinite() {
+        out.push_str(if number.is_nan() { "Double.NaN" } else if number > 0.0 { "Double.POSITIVE_INFINITY" } else { "Double.NEGATIVE_INFINITY" })
+        return
+    }
+    match bits {
+        DOUBLE_MAX => out.push_str("Double.MAX_VALUE"),
+        DOUBLE_PI => out.push_str("Math.PI"),
+        DOUBLE_E => out.push_str("Math.E"),
+        _ => push_double(mut out, number),
+    }
+}
+
+fn is_likely_float(bits: u32, mut work: u64) -> bool {
+    match bits {
+        FLOAT_NAN | FLOAT_MAX | FLOAT_PI | FLOAT_E => { return true }
+        0x7fffffff | 0x80000000 => { return false }
+        _ => (),
+    }
+    let package = bits >> 24
+    let is_resource = (package == 0x7f || package == 1) && ((bits >> 16) & 0xff) < 0x1f && (bits & 0xffff) < 0xfff
+    !is_resource && is_shorter(std.f32.from_bits(bits).to_f64(), bits.to_i32().to_i64(), mut work)
+}
+
+fn is_likely_double(bits: u64, mut work: u64) -> bool {
+    match bits {
+        DOUBLE_NAN | DOUBLE_MAX | DOUBLE_PI | DOUBLE_E => { return true }
+        0x7fffffffffffffff | 0x8000000000000000 => { return false }
+        _ => (),
+    }
+    is_shorter(std.f64.from_bits(bits), bits.to_i64(), mut work)
+}
+
+/// Says if `number` is shorter than `whole` when both are written with an exponent. What follows
+/// three zeros or three nines in `number` does not count: it comes from rounding. Both have the
+/// same sign.
+priv fn is_shorter(number: f64, whole: i64, mut work: u64) -> bool {
+    if number.is_nan() || whole == 0 { return false }
+    if number.is_infinite() { return true }
+    let text = ""
+    text.push_i64(whole)
+    let whole_digits = read_scientific(if whole < 0 { text[1..] } else { text })
+    let longest = written_len(whole_digits, whole_digits.digits.len())
+    text = ""
+    text.push_f64_shortest(number.abs())
+    let shortest = read_scientific(text)
+    // `DecimalFormat` may use more digits, but never far fewer.
+    if written_len(shortest, kept_digits(shortest.digits)) > longest + 1 { return false }
+    let formatted = format_digits(number.abs(), move shortest, mut work)
+    written_len(formatted, kept_digits(formatted.digits)) < longest
+}
+
+/// How many characters the number takes with its first `kept` digits, but without a sign. The
+/// point stays if the number had more than one digit.
+priv fn written_len(number: Scientific, kept: u64) -> u64 {
+    let exponent = ""
+    exponent.push_i64(number.exponent)
+    kept + (if number.digits.len() > 1 { 1 } else { 0 }) + 1 + exponent.len()
+}
+
+/// How many digits come before the first three zeros behind the point, or before three nines.
+priv fn kept_digits(digits: [u8]) -> u64 {
+    let zeros = std.bytes.find(digits, 1, digits.len(), b"000")
+    if zeros < digits.len() { zeros } else { std.bytes.find(digits, 1, digits.len(), b"999") }
+}

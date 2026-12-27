@@ -1,0 +1,152 @@
+namespace biopsy.java
+
+/// Below this power of two Java takes the digits of a whole number as they are.
+const WHOLE_BITS: i64 = 62
+
+/// The work for each digit of a number that takes long division, compared to a step that only looks at
+/// a byte.
+const DIGIT_WORK: u64 = 64
+
+/// The digits that Java's `DecimalFormat` picks for a number above zero. They are not always the
+/// shortest ones, nor the nearest.
+fn format_digits(number: f64, move shortest: Scientific, mut work: u64) -> Scientific {
+    let bits = std.f64.to_bits(number)
+    let fraction = bits & 0xfffffffffffff
+    let stored_exponent = (bits >> 52).to_i64()
+    let mantissa = if stored_exponent == 0 { fraction } else { fraction | 0x10000000000000 }
+    // The number is `mantissa` times two to the power of `unit`.
+    let unit = std.num.max(stored_exponent, 1) - 1075
+    let power = unit + 63 - mantissa.leading_zeros().to_i64()
+    if power <= WHOLE_BITS && unit + mantissa.trailing_zeros().to_i64() >= 0 { return whole_digits(number.to_u64(), power) }
+    // Both ways end at the first digits from which rounding leads back to the number. They only part
+    // where the first digits have rules of their own, where the next smaller number is nearer than
+    // the next larger one, and where digits may lie exactly in the middle between two numbers.
+    if shortest.digits.len() > 2 && mantissa.popcount() > 1 && !may_end_in_middle(mantissa, unit, shortest) {
+        return shortest
+    }
+    let found = fraction_digits(mantissa, unit, power)
+    work += found.digits.len() * DIGIT_WORK
+    found
+}
+
+/// Says if a number with as many digits as `shortest` may lie in the middle between two numbers.
+/// The middle is an odd multiple of half a unit, so it needs all the fives in the power of ten.
+priv fn may_end_in_middle(mantissa: u64, unit: i64, shortest: Scientific) -> bool {
+    let zeros = shortest.exponent + 1 - shortest.digits.len().to_i64()
+    // Below, the middle has more digits than fit. Above, it has too few fives.
+    if unit < 1 || zeros > unit - 1 || zeros > 23 { return false }
+    let fives: u64 = 1
+    for _ in 0..zeros { fives *= 5 }
+    (mantissa * 2 + 1) % fives == 0 || (mantissa * 2 - 1) % fives == 0
+}
+
+/// Leaves out the last digits of a number that has more of them than a `double` can hold.
+priv fn whole_digits(whole: u64, power: i64) -> Scientific {
+    let step: u64 = 1
+    while power > 53 && step * 10 <= (1u64 << (power - 54).to_u64()) { step *= 10 }
+    let rounded = if step > 1 && whole % step >= step / 2 { whole / step + 1 } else { whole / step }
+    let text = ""
+    text.push_u64(rounded)
+    let number = read_scientific(text)
+    while step > 1 {
+        step /= 10
+        number.exponent += 1
+    }
+    number
+}
+
+/// Takes digit by digit until what is left is less than half the distance to the next number.
+priv fn fraction_digits(mantissa: u64, unit: i64, power: i64) -> Scientific {
+    let is_power_of_two = mantissa.popcount() == 1
+    let halvings: i64 = if is_power_of_two { 2 } else { 1 }
+    let ten = std.bigint.BigInt.from_u64(10)
+    let exponent = guess_exponent(mantissa, power)
+    let raised = std.num.max(unit - halvings, 0).to_u64()
+    let lowered = std.num.max(halvings - unit, 0).to_u64()
+    let scale_up = ten.pow(std.num.max(-exponent, 0).to_u32())
+    // The number is `rest / whole` times ten to the power of `exponent`.
+    let margin = scale_up.shl(raised)
+    let rest = margin.mul(std.bigint.BigInt.from_u64(mantissa << halvings.to_u64()))
+    let whole = ten.pow(std.num.max(exponent, 0).to_u32()).shl(lowered)
+    let limit = whole.mul(ten)
+    let is_small = fits_64_bits(mantissa, unit, power, exponent)
+    let digits: Vec<u8> = []
+    let is_low = false
+    let is_high = false
+    let is_first = true
+    while !is_low && !is_high {
+        let digit: u8 = '0'
+        while rest.cmp(whole) != .Less {
+            rest = rest.sub(whole)
+            digit += 1
+        }
+        rest = rest.mul(ten)
+        margin = margin.mul(ten)
+        is_low = rest.cmp(margin) == .Less
+        let above = rest.add(margin).cmp(limit)
+        is_high = above == .Greater || (above == .Equal && !is_small)
+        if is_first && digit == '0' && !is_high { exponent -= 1 } else { digits.push(digit) }
+        // Java writes numbers outside this range with an exponent and two digits at least.
+        if is_first && (exponent < -3 || exponent >= 8) {
+            is_low = false
+            is_high = false
+        }
+        is_first = false
+    }
+    let half = rest.add(rest).cmp(limit)
+    let is_odd = digits[digits.len() - 1] % 2 == 1
+    if is_high && (!is_low || half == .Greater || (half == .Equal && is_odd)) {
+        let at = digits.len() - 1
+        while at > 0 && digits[at] == '9' { at -= 1 }
+        digits.truncate(at + 1)
+        if digits[at] == '9' {
+            digits[at] = '1'
+            exponent += 1
+        } else {
+            digits[at] += 1
+        }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    Scientific { digits, exponent }
+}
+
+/// The power of ten below the number, or one more: Java computes it from the first bits alone.
+priv fn guess_exponent(mantissa: u64, power: i64) -> i64 {
+    let normal = mantissa << (mantissa.leading_zeros() - 11)
+    let first = std.f64.from_bits(0x3ff0000000000000 | (normal & 0xfffffffffffff))
+    let guess = (first - 1.5) * 0.289529654 + 0.176091259 + power.to_f64() * 0.301029995663981
+    let whole = guess.to_i64()
+    if whole.to_f64() > guess { whole - 1 } else { whole }
+}
+
+/// Says if Java counts with 64 bits here. Then a rest that ends exactly in the middle between two
+/// numbers is not rounded up.
+priv fn fits_64_bits(mantissa: u64, unit: i64, power: i64, exponent: i64) -> bool {
+    let fives_up = std.num.max(-exponent, 0)
+    let fives_down = std.num.max(exponent, 0)
+    let used_bits = 64 - mantissa.leading_zeros().to_i64() - mantissa.trailing_zeros().to_i64()
+    let below_point = std.num.max(used_bits - power - 1, 0)
+    let twos_up = fives_up + below_point + power
+    let twos_down = fives_down + below_point
+    let mantissa_bits = 64 - mantissa.leading_zeros().to_i64()
+    let twos_margin = twos_up - mantissa_bits - (if used_bits == 1 { 1 } else { 0 })
+    twos_up -= used_bits - 1
+    let shared = std.num.min(twos_up, twos_down)
+    twos_up -= shared
+    twos_down -= shared
+    twos_margin -= shared
+    if twos_margin < 0 {
+        twos_up -= twos_margin
+        twos_down -= twos_margin
+    }
+    used_bits + twos_up + bits_of_five(fives_up) < 64 && twos_down + 1 + bits_of_five(fives_down + 1) < 64
+}
+
+/// How many bits five to this power takes, or more if they are far too many for a number of 64 bits.
+priv fn bits_of_five(power: i64) -> i64 {
+    if power == 0 { return 0 }
+    if power >= 27 { return power * 3 }
+    let value: u64 = 1
+    for _ in 0..power { value *= 5 }
+    64 - value.leading_zeros().to_i64()
+}

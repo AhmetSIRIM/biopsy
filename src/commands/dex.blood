@@ -27,6 +27,31 @@ pub fn dex_references(
     }
 }
 
+pub fn dex_code(
+    data: [u8],
+    input: biopsy.cli.Input,
+    mut out: std.io.StdoutWriter,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { biopsy.Failure, std.sys.IoError } {
+    let class = input.required("class")?
+    let method = input.optional("method")?
+    let proguard_files = biopsy.dex.ProguardFiles { mapping: input.optional("proguard-mappings")? }
+    if input.optional("proguard-folder")? is .Some(folder) { proguard_files = proguard_files_in(folder)? }
+    let proguard = proguard_files.read()?
+    let found = biopsy.dex.find_dex_files(data, input.apk()?)?
+    let request = biopsy.dex.CodeRequest.new(class, method, proguard)
+    if found.write_code(data, proguard, request, mut out)? { return }
+    let what = match method { .Some(name) => "method $name in the class $class", .None => "class $class" }
+    fail biopsy.Failure { message: "there is no $what in the APK" }
+}
+
+priv fn proguard_files_in(
+    folder: str,
+) -> biopsy.dex.ProguardFiles needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = biopsy.dex.find_proguard_files(folder)?
+    if files.are_missing() { std.sys.Stdio.eprintln("biopsy: no files of ProGuard found in $folder") }
+    files
+}
+
 pub fn dex_packages(
     data: [u8],
     input: biopsy.cli.Input,
@@ -39,10 +64,7 @@ pub fn dex_packages(
         seeds: input.optional("proguard-seeds")?
         usages: input.optional("proguard-usages")?
     }
-    if input.optional("proguard-folder")? is .Some(folder) {
-        proguard_files = biopsy.dex.find_proguard_files(folder)?
-        if proguard_files.are_missing() { std.sys.Stdio.eprintln("biopsy: no files of ProGuard found in $folder") }
-    }
+    if input.optional("proguard-folder")? is .Some(folder) { proguard_files = proguard_files_in(folder)? }
     let proguard = proguard_files.read()?
     let filter = biopsy.dex.PackageFilter {
         defined_only: input.has("defined-only")

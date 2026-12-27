@@ -1,0 +1,89 @@
+namespace biopsy.dex
+
+const SPUT: u8 = 0x67
+const LAST_SPUT: u8 = 0x6d
+
+/// The code of a method. Addresses in it count units of 16 bits.
+@derive(Copy)
+struct Code {
+    data: [u8]
+    registers: u64
+    try_count: u64
+    tries_at: u64
+    debug_at: u64
+}
+
+/// Data that lies between the instructions. The unit where it begins says what it is.
+@derive(Copy, Eq)
+enum Payload {
+    None
+    PackedSwitch
+    SparseSwitch
+    Array
+}
+
+@derive(Copy)
+struct Instruction {
+    opcode: u8
+    form: Form
+    units: u64
+    payload: Payload
+    /// It does nothing. Unknown instructions count as such ones.
+    is_nop: bool
+    is_unknown: bool
+}
+
+fn File.code(file: File, at: u64) -> Code fails { biopsy.Failure } {
+    let start = at + 16
+    let len = u32_at(file.data, at + 12)?.to_u64() * 2
+    if start > file.data.len() || len > file.data.len() - start { fail damaged("the code of a method lies outside the file") }
+    Code {
+        data: file.data[start..start + len]
+        registers: u16_at(file.data, at)?.to_u64()
+        try_count: u16_at(file.data, at + 6)?.to_u64()
+        tries_at: (start + len + 3) / 4 * 4
+        debug_at: u32_at(file.data, at + 8)?.to_u64()
+    }
+}
+
+@inline
+fn Code.units(code: Code) -> u64 { code.data.len() / 2 }
+
+/// The unit at an address inside of the code.
+@inline
+fn Code.unit(code: Code, at: u64) -> u32 { std.bytes.load_u16_le(code.data, at * 2).to_u32() }
+
+/// A number of two units, the lower one first.
+@inline
+fn Code.wide(code: Code, at: u64) -> u32 { std.bytes.load_u32_le(code.data, at * 2) }
+
+/// Reads what begins at an address. All its units lie inside of the code.
+@inline
+fn Code.instruction(code: Code, at: u64, opcodes: Opcodes) -> Instruction fails { biopsy.Failure } {
+    let unit = code.unit(at)
+    let opcode = (unit & 255).to_u8()
+    if opcode == 0 && unit != 0 { return code.payload(at, unit)? }
+    let form = opcodes.form(opcode)
+    let units = form.units()
+    if units > code.units() - at { fail damaged("the last instruction of a method is cut off") }
+    let is_unknown = form == .F10x && !opcodes.knows(opcode)
+    Instruction { opcode, form, units, payload: .None, is_nop: opcode == 0 || is_unknown, is_unknown }
+}
+
+priv fn Code.payload(code: Code, at: u64, unit: u32) -> Instruction fails { biopsy.Failure } {
+    let payload: Payload = match unit { 0x100 => .PackedSwitch, 0x200 => .SparseSwitch, 0x300 => .Array, _ => .None }
+    let left = code.units() - at
+    let units: u64 = 1
+    if payload != .None {
+        if left < 4 && (payload != .SparseSwitch || left < 2) { fail damaged("the data of an instruction is cut off") }
+        let count = code.unit(at + 1).to_u64()
+        units = match payload {
+            .PackedSwitch => 4 + count * 2,
+            .SparseSwitch => 2 + count * 4,
+            _ => 4 + (count * code.wide(at + 2).to_u64() + 1) / 2,
+        }
+        if units > left { fail damaged("the data of an instruction is cut off") }
+    }
+    let is_unknown = payload == .None
+    Instruction { opcode: 0, form: .F10x, units, payload, is_nop: is_unknown, is_unknown }
+}
