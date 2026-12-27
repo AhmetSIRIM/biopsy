@@ -32,7 +32,7 @@ pub fn push_text(mut out: std.bytes.Bytes, raw: [u8]) {
 }
 
 /// Whether every character of a string of a dex file is complete and written in the shortest form.
-/// Only the zero is always written as two bytes. Halves of a pair may stand alone.
+/// The one exception is zero, which is written as two bytes. Halves of a pair may stand alone.
 pub fn is_valid_text(raw: [u8]) -> bool {
     if std.bytes.is_ascii(raw) { return true }
     let i: u64 = 0
