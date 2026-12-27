@@ -106,6 +106,7 @@ func run(program string, args []string) result {
 	if runtime.GOOS != "darwin" {
 		memory *= 1024 // Linux counts in kilobytes.
 	}
+	// macOS leaves out the short helpers that the start script of apkanalyzer runs before Java.
 	used := cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
 	return result{time: took, memory: memory, cores: float64(used) / float64(took)}
 }
