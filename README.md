@@ -1,7 +1,8 @@
 # biopsy
 
-Looks inside an APK, fast. biopsy has the commands and the output of `apkanalyzer` from the Android
-SDK, but it is one small program that starts at once and needs no Java. It is written in
+Looks inside an APK, fast. biopsy has the output of `apkanalyzer` from the Android SDK and all but
+three of its commands, but it is one small program that starts at once and needs no Java. Where it
+differs, [the list below](#the-same-output) says so. It is written in
 [Blood](https://github.com/anomalyco/blood).
 
 It also has a command of its own, which says what changed from one APK to the next, as Markdown for
@@ -38,7 +39,8 @@ The report goes on with permissions, code by package, and files.
 
 ## Build
 
-Install Blood, then:
+There is no download yet. Install [Blood](https://github.com/anomalyco/blood) in the version that
+`package.blood` names, then:
 
 ```sh
 blood build biopsy.main -o biopsy
@@ -80,8 +82,10 @@ programs give the same output.
 
 - Most of the time of a short command goes into loading apkanalyzer, before it reads the APK:
   `apkanalyzer --help` takes about as long.
-- `apk download-size` is the smallest gain. It packs the whole APK once more, and biopsy uses more
-  cores for it.
+- `apk download-size` is the smallest gain. It packs the whole APK once more, and most of the gain for
+  a large APK comes from using more cores. Counted in processor time, biopsy needs about a fifth of
+  apkanalyzer's for Aegis, but still more than three quarters for Element X. With few cores, expect
+  less than the table shows.
 - `files list --raw-size --download-size` takes more memory than apkanalyzer for a large APK: 240 MB
   against 218 MB for Element X.
 
@@ -96,7 +100,8 @@ go run ./cmd/measure -apkanalyzer "$ANDROID_HOME/cmdline-tools/latest/bin/apkana
 ## The same output
 
 `scripts/compare.sh` runs the commands of `scripts/commands.txt` with both programs on real apps
-and fails if one byte or an exit status differs:
+and fails if one byte or an exit status differs. Run it with Java 19 or later, because older versions
+write some numbers of `dex code` in another way:
 
 ```sh
 scripts/fetch-apks.sh apks
