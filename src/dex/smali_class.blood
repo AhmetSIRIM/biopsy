@@ -411,7 +411,7 @@ priv fn Smali.add_methods(
 }
 
 /// Appends the start of a declaration up to the type of the result. Returns where the name begins.
-/// The reference checks the name and that type only if the method has code.
+/// The reference writes the name and that type without a check if the method has no code.
 priv fn Smali.push_method_head(
     mut smali: Smali,
     source: Source,

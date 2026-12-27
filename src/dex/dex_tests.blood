@@ -7,6 +7,7 @@ priv struct SampleClass {
     static_fields: Vec<u64> = []
     instance_fields: Vec<u64> = []
     methods: Vec<u64> = []
+    virtual_methods: Vec<u64> = []
     /// How many values follow, and the values themselves.
     values: Vec<u8> = []
     annotated_field: Option<u32> = .None
@@ -138,12 +139,12 @@ priv fn SampleDex.write_behind(dex: SampleDex, before: [u8]) -> Vec<u8> {
             put_u32(mut out, entry + 28, out.len())
             out.push_bytes(class.values)
         }
-        if class.static_fields.len() + class.instance_fields.len() + class.methods.len() == 0 { continue }
+        if class.static_fields.len() + class.instance_fields.len() + class.methods.len() + class.virtual_methods.len() == 0 { continue }
         put_u32(mut out, entry + 24, out.len())
         out.push(class.static_fields.len().to_u8())
         out.push(class.instance_fields.len().to_u8())
         out.push(class.methods.len().to_u8())
-        out.push(0)
+        out.push(class.virtual_methods.len().to_u8())
         for list in [class.static_fields.view_of(), class.instance_fields.view_of()] {
             let previous: u64 = 0
             for index in list {
@@ -152,14 +153,16 @@ priv fn SampleDex.write_behind(dex: SampleDex, before: [u8]) -> Vec<u8> {
                 previous = index
             }
         }
-        let previous: u64 = 0
-        for index in class.methods {
-            out.push((index - previous).to_u8())
-            out.push(1)
-            out.push((codes[index] & 127).to_u8() | 128)
-            out.push((codes[index] >> 7 & 127).to_u8() | 128)
-            out.push((codes[index] >> 14).to_u8())
-            previous = index
+        for list in [class.methods.view_of(), class.virtual_methods.view_of()] {
+            let previous: u64 = 0
+            for index in list {
+                out.push((index - previous).to_u8())
+                out.push(1)
+                out.push((codes[index] & 127).to_u8() | 128)
+                out.push((codes[index] >> 7 & 127).to_u8() | 128)
+                out.push((codes[index] >> 14).to_u8())
+                previous = index
+            }
         }
     }
     // The map: a list of all parts, left empty.

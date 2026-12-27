@@ -454,6 +454,26 @@ test "a member that is there twice behind one of the other kind is marked" {
         # .field public f:I
 
         """)
+
+    let with_methods = SampleDex {
+        classes: [SampleClass { name: "LA;", methods: [0], virtual_methods: [0, 0, 0] }]
+        methods: [SampleMethod { class: "LA;", name: "run" }]
+    }.write()
+    let methods = smali(with_methods, "A", .None)?
+    assert methods.contains("# There is both a direct and virtual method with this signature.\n")
+    assert methods.ends_with("""
+        .method public run()V
+        .end method
+
+        # duplicate method ignored
+        # .method public run()V
+        # .end method
+
+        # duplicate method ignored
+        # .method public run()V
+        # .end method
+
+        """)
 }
 
 test "a mapping gives the original names" {
