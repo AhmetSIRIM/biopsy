@@ -153,10 +153,12 @@ pub fn File.cursor(file: File, at: u64) -> Cursor fails { biopsy.Failure } {
     Cursor { data: file.data, at }
 }
 
-/// The bytes of a name as the file stores them, which is not quite UTF-8: see [push_text].
+/// The bytes of a name as the file stores them, which is not quite UTF-8: see [push_text]. Fails if
+/// they are not valid text, as apkanalyzer does.
 pub fn File.string(file: File, index: u64, mut effort: Effort) -> [u8] fails { biopsy.Failure } {
     let name = file.text(index, LONGEST_NAME, mut effort)?
     if name.len() > LONGEST_NAME { fail biopsy.Failure { message: "a name in the dex file is too long" } }
+    if !is_valid_text(name) { fail damaged("a name is not valid text") }
     name
 }
 
