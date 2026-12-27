@@ -2,7 +2,7 @@ namespace biopsy.dex
 
 /// Appends a string of a dex file as UTF-8. Dex files write a zero as two bytes and a character
 /// beyond 16 bits as a pair of halves with three bytes each. A half without the other becomes `?`,
-/// as in Java.
+/// as in Java. `raw` has to be valid, see [is_valid_text].
 pub fn push_text(mut out: std.bytes.Bytes, raw: [u8]) {
     if std.bytes.is_ascii(raw) {
         out.push_bytes(raw)
@@ -29,6 +29,29 @@ pub fn push_text(mut out: std.bytes.Bytes, raw: [u8]) {
             i += 1
         }
     }
+}
+
+/// Whether every character of a string of a dex file is complete and written in the shortest form.
+/// Only the zero is always written as two bytes. Halves of a pair may stand alone.
+pub fn is_valid_text(raw: [u8]) -> bool {
+    if std.bytes.is_ascii(raw) { return true }
+    let i: u64 = 0
+    while i < raw.len() {
+        let byte = raw[i]
+        if byte < 0x80 {
+            i += 1
+        } else if byte >> 5 == 6 && i + 1 < raw.len() && raw[i + 1] >> 6 == 2 {
+            let char = ((byte.to_u32() & 31) << 6) | (raw[i + 1].to_u32() & 63)
+            if char != 0 && char < 0x80 { return false }
+            i += 2
+        } else if byte >> 4 == 14 && i + 2 < raw.len() && raw[i + 1] >> 6 == 2 && raw[i + 2] >> 6 == 2 {
+            if half_at(raw, i) < 0x800 { return false }
+            i += 3
+        } else {
+            return false
+        }
+    }
+    true
 }
 
 priv fn half_at(raw: [u8], at: u64) -> u32 {

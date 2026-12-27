@@ -643,3 +643,25 @@ test "names of a dex file are turned into UTF-8" {
     push_text(mut out, [76, 0xC3, 0xA9, 0xC0, 0x80, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80, 0xED, 0xA0, 0xBD, 59])
     assert std.text.from_utf8_lossy(out) == "L\u{e9}\0\u{1F600}?;"
 }
+
+test "names that are not valid text are found" {
+    let valid: Vec<Vec<u8>> = [[], [76, 59], [0xC0, 0x80], [0xC3, 0xA9], [0xED, 0xA0, 0xBD], [0xED, 0xB8, 0x80, 0xED, 0xA0, 0xBD]]
+    for raw in valid { assert is_valid_text(raw) }
+    let damaged: Vec<Vec<u8>> = [
+        [0xED, 0xC0, 0x80, 0xED, 0xB0, 0x80], [0xED, 0xA0, 0x80, 0xED, 0xF0, 0x80], [0xED, 0xA0], [0xC3], [0x80], [0xFF, 65], [0xF0, 0x9F, 0x98, 0x80]
+        [0xC1, 0xBF], [0xE0, 0x80, 0x80]
+    ]
+    for raw in damaged { assert !is_valid_text(raw) }
+}
+
+test "a dex file with a damaged name is refused" {
+    provide { std.tasks.PoolTasks } {
+        let data = first_dex()
+        let at: u64 = 0
+        while data[at..at + 11] != b"Lapp/Empty;" { at += 1 }
+        let damage: Vec<u8> = [0xED, 0xC0, 0x80, 0xED, 0xB0, 0x80]
+        for i in 0..damage.len() { data[at + 1 + i] = damage[i] }
+        let error = (try rows(data, [], PackageFilter {}, no_proguard())).err()
+        assert error is .Some(e) && e.message.contains("a name is not valid text")
+    }
+}
