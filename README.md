@@ -37,9 +37,20 @@ biopsy apk diff NewPipe_v0.29.1.apk NewPipe_v0.29.2.apk
 
 The report goes on with permissions, code by package, and files.
 
-## Build
+## Install
 
-There is no download yet. Install [Blood](https://github.com/anomalyco/blood) in the version that
+Each [release](https://github.com/AhmetSIRIM/biopsy/releases) has the program for Macs with Apple silicon
+(`macos-arm64`, macOS 15 or later) and for Linux (`linux-x64` and `linux-arm64`, tested on Ubuntu 22.04):
+
+```sh
+curl -fsSL https://github.com/AhmetSIRIM/biopsy/releases/latest/download/biopsy-macos-arm64.tar.gz | tar -xz
+./biopsy-macos-arm64/biopsy --help
+```
+
+On Linux it needs a processor with AVX2 (x64) or with the ARMv8.2 instructions (arm64), which most have since
+about 2015 and 2018.
+
+To build it yourself, install [Blood](https://github.com/anomalyco/blood) in the version that
 `package.blood` names, then:
 
 ```sh
