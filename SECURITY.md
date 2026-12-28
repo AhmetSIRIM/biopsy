@@ -15,4 +15,5 @@ These are not:
   Be careful when you print the content of an APK that you do not trust to a terminal.
 - Other wrong output. That is a bug, so please open an issue for it.
 
-A vulnerability in Blood belongs to its authors. Report it to them, in private if you can.
+biopsy is written in [Blood](https://github.com/anomalyco/blood). Report a vulnerability in Blood itself to its authors, in
+private if you can. If an APK can trigger it through biopsy, or if you are not sure, report it here, too.
