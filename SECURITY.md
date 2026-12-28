@@ -9,6 +9,10 @@ An APK can come from a stranger, so these are vulnerabilities, too:
 - An APK makes biopsy crash, never end, or take far more memory than its content explains.
 - An APK makes biopsy start a program, or read or write files other than the ones named on the command line.
 
-Wrong output is a bug and not a vulnerability. Please open an issue for it.
+These are not:
+
+- Control characters from an APK in the output. biopsy prints the same bytes as apkanalyzer, so that scripts can switch.
+  Be careful when you print the content of an APK that you do not trust to a terminal.
+- Other wrong output. That is a bug, so please open an issue for it.
 
 A vulnerability in Blood belongs to its authors. Report it to them, in private if you can.
