@@ -1,0 +1,7 @@
+namespace biopsy
+
+test "package.blood has the version that --version prints" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"")
+    }
+}

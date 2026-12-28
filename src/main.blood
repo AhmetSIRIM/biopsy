@@ -1,5 +1,6 @@
 namespace biopsy
 
+/// The version of biopsy, for `--version`. `package.blood` has the same one, which a test checks.
 pub const VERSION: str = "0.1.0"
 
 pub fn main() -> u8 {
