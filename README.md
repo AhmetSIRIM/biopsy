@@ -1,5 +1,7 @@
 # biopsy
 
+[![BloodPkg](https://bloodpkg.org/badge/ahmetsirim/biopsy.svg)](https://bloodpkg.org/pkg/ahmetsirim/biopsy/)
+
 Looks inside an APK, fast. biopsy has the output of `apkanalyzer` from the Android SDK and all but
 three of its commands, but it is one small program that starts at once and needs no Java. Where it
 differs, [the list below](#the-same-output) says so. It is written in
