@@ -43,7 +43,7 @@ pub fn find_proguard_files(given_path: str) -> ProguardFiles needs { std.sys.Fs 
         names.sort()
     } else {
         let start = match std.bytes.rfind_byte(path, '/') { .Some(slash) => slash + 1, .None => 0 }
-        folder = path[..start]
+        folder = path[..start].clone()
         names.push(path[start..].clone())
     }
     let files = ProguardFiles {}
